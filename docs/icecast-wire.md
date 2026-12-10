@@ -80,7 +80,7 @@ stays on ordinary HTTP/1.1 with chunked or content-length framing.
 | No `icy-url` | There is no safe public station URL; upstream URLs may contain credentials or signed query strings. |
 | `icy-br` may be absent | Better than claiming a configured transcode rate for a forwarded stream. |
 | Metadata interval `16128`, not `16000` | A whole number of audio frames and Shoutcast 16-byte blocks, so a block never splits a frame. The header and body agree. |
-| `HEAD` → `405` | Icecast 2.4.4 returns `400`. `405` is the correct status for a resource with no HEAD representation; neither starts a pipeline. |
+| `HEAD` / unsupported methods → `405` | Icecast 2.4.4 returns `400`. `405` is the correct status for a resource with no HEAD representation; neither starts a pipeline. |
 | Error bodies are FastAPI JSON/plain text, not Icecast HTML | The status codes are what clients act on; matching the HTML would add no compatibility. |
 | No `Accept-Encoding: identity`, `Allow` | Those are 2.5.0 additions, not present in the 2.4.4 reference. |
 | Header order | Semantically irrelevant; the block is built for readable conventional casing. |

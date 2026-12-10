@@ -55,7 +55,7 @@ a change.
 - **No HTTP chunk framing reaches a radio.** The live body is connection-
   delimited on the wire; internal queue pieces and paced writes are unchanged.
 - **`HEAD` cannot allocate a pipeline.** It returns `405` (Icecast 2.4.4 returns
-  `400`); both are documented as intentional.
+  `400`), as do other unsupported methods; both are documented as intentional.
 - **Metadata remains opt-in per request.** `icy-metaint` and the blocks appear
   only when both the setting and `Icy-MetaData: 1` are present, with the
   existing frame-aligned grid.
