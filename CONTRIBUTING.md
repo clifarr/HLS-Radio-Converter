@@ -240,6 +240,8 @@ Architecture, in the order data flows:
 | `metrics.py` | The one snapshot every numbers endpoint is rendered from. |
 | `web.py` | Each page's context, and the settings form: the field list is the one place a setting's label, help and type live. |
 | `api.py` | FastAPI app: routes, and the per-request streaming machinery they hand off to. v1-compatible paths, `/health`, `/probe`, pages. |
+| `wire.py` | The ASGI scope key that marks a successful live-audio response for the wire adapter. Imported by `api.py`, so it stays free of uvicorn/h11 imports. |
+| `wire_h11.py` | The listener-facing Uvicorn/h11 adapter: one response writer and one peer-state decision, selected per request by the scope key. Everything else stays on the ordinary HTTP/1.1 stack. See [docs/icecast-wire.md](docs/icecast-wire.md) and `tests/test_icecast_wire.py` (raw TCP, not `TestClient`). |
 | `monitor.py` | Process watchdog: memory and event-loop-lag based clean restart. |
 | `check.py` | `radioconv check`, including the generated end-to-end stream test. |
 | `templates/` | The three HTML pages (`index`, `dashboard`, `settings`) on a shared `base.html`. |

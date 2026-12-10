@@ -30,6 +30,7 @@ import uvicorn
 from radioconv import ffmpeg as ffmpeg_mod
 from radioconv.api import create_app
 from radioconv.config import Settings
+from radioconv.wire_h11 import listener_wire_protocol
 
 pytest_plugins = ()
 
@@ -287,6 +288,10 @@ def serving(settings: Settings) -> Generator[str, None, None]:
             port=port,
             log_level="warning",
             loop="asyncio",
+            # The production launch path (`radioconv serve`), so a test that
+            # reaches a real socket sees the same wire profile a radio does.
+            http=listener_wire_protocol(),
+            server_header=False,
         )
     )
     thread = threading.Thread(target=server.run, daemon=True)
@@ -365,7 +370,13 @@ def live_server() -> Iterator[str]:
     app = create_app(settings)
 
     config = uvicorn.Config(
-        app, host="127.0.0.1", port=settings.port, log_level="warning", loop="asyncio"
+        app,
+        host="127.0.0.1",
+        port=settings.port,
+        log_level="warning",
+        loop="asyncio",
+        http=listener_wire_protocol(),
+        server_header=False,
     )
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
