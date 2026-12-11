@@ -1366,7 +1366,14 @@ async def _insert_icy_metadata(
                 since = 0
 
 
-def stall_watchdog_due(lag: float, session: StreamSession, settings: Settings, now: float) -> bool:
+def stall_watchdog_due(
+    lag: float,
+    session: StreamSession,
+    settings: Settings,
+    now: float,
+    *,
+    queue_empty: bool = True,
+) -> bool:
     """Should this listener's connection be closed after *lag* seconds of silence?
 
     A Frontier-Silicon radio cannot recover from a gap in the audio it is fed.
@@ -1399,12 +1406,41 @@ def stall_watchdog_due(lag: float, session: StreamSession, settings: Settings, n
     not the subscriber, because that storm is a station-wide event: two
     connections dropping together must not each justify a third.
 
+    Two conditions make the threshold honest, and both were added after a
+    field regression where this watchdog turned one interference stall into a
+    permanent reconnect loop:
+
+    * **The station's cadence raises the floor.** A live station publishes one
+      segment per ``#EXT-X-TARGETDURATION``; between bursts there is nothing to
+      release, so the gap is legitimately as long as the cadence. On a
+      ten-second station the 1.0 s threshold sat far *below* that, and the
+      measured gaps that closed connections clustered at **1.00-1.38 s** -
+      ordinary scheduling jitter around a burst boundary, not a stall. The
+      effective threshold is therefore at least half the cadence, which leaves
+      the 1.0 s default in force for short-segment stations and gives a
+      ten-second station 5.0 s.
+
+    * **A listener with audio still queued is not starved.** ``lag`` measures
+      how long since a chunk was *released*, which is not the same thing: the
+      pacer deliberately holds chunks back to keep a radio at realtime, and the
+      radio is playing from its own buffer throughout. Measured on the real
+      service during the regression: gaps of 1.08 s, 1.46 s and 3.06 s were
+      all observed with **18 pieces still queued**. Closing there destroys a
+      buffer that was doing its job. Only an empty queue means the radio has
+      nothing left to play.
+
     Pure on purpose - the caller records the decision, so the arithmetic can be
     tested without a socket, a clock, or a radio.
     """
     if settings.stall_reconnect_seconds <= 0.0:
         return False
-    if lag < settings.stall_reconnect_seconds:
+    if not queue_empty:
+        return False
+    threshold = settings.stall_reconnect_seconds
+    cadence = session.pipeline.stats.target_duration
+    if cadence > 0:
+        threshold = max(threshold, cadence / 2.0)
+    if lag < threshold:
         return False
     previous = session.last_stall_reconnect
     if previous is None:
@@ -1797,7 +1833,13 @@ async def _stream(
                 # read for that second. See `write_slices`.
                 for piece in write_slices(chunk, _pace_rate(session_settings, session)):
                     lag = await pacer.wait(len(piece))
-                    if stall_watchdog_due(lag, session, session_settings, time.monotonic()):
+                    if stall_watchdog_due(
+                        lag,
+                        session,
+                        session_settings,
+                        time.monotonic(),
+                        queue_empty=subscriber.queue.empty(),
+                    ):
                         close_reason = "stall-reconnect"
                         session.last_stall_reconnect = time.monotonic()
                         session.stall_reconnects += 1

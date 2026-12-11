@@ -26,4 +26,4 @@ __all__ = ["__version__"]
 
 #: Experimental tester build for the Icecast wire-compatibility PR. This is not
 #: a released version; see the "Unreleased" section of CHANGELOG.md.
-__version__ = "2.4.5.dev1+pr.icecast"
+__version__ = "2.4.5.dev2+pr.icecast"

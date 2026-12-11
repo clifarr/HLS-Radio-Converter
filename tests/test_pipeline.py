@@ -206,6 +206,63 @@ async def test_passthrough_startup_feeds_every_pending_segment():
     assert offsets == sorted(offsets), f"segments emitted out of order: {offsets}"
 
 
+async def test_the_playlist_cadence_reaches_the_stats(monkeypatch):
+    """The session and the watchdog both need the station's cadence.
+
+    A live station publishes one segment per ``#EXT-X-TARGETDURATION``. That
+    number decides how much audio the reserve must hold for a rejoin to resume
+    (two cadences) and how long a listener's queue may legitimately be empty
+    before the watchdog calls it a stall (half a cadence). Without it both fall
+    back to fixed seconds, which is exactly how a 10 s station ended up with a
+    1.0 s silence threshold that fired at every burst boundary.
+    """
+    frames = b"".join(_adts_frame(bytes([0x40 + index]) * 40) for index in range(40))
+    segment = build_test_ts(frames)
+    settings = Settings(prefer_passthrough=True, output_codec="adts")
+
+    class _Info:
+        container = "ts"
+        target_duration = 10.0
+
+    class _Tracker:
+        endlist = True
+        target_duration = 10.0
+
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.info = Segment(url="http://x/100.ts", sequence=100, duration=10.0)
+
+        async def prime(self):
+            return _Info()
+
+        def take_buffered(self) -> list:
+            return [self.info]
+
+        async def poll(self) -> list:
+            return []
+
+        def seconds_until_reload(self) -> float:
+            return 0.0
+
+    monkeypatch.setattr(pipeline, "PlaylistTracker", _Tracker)
+
+    stream = pipeline.StreamPipeline(settings, ["http://x/one.m3u8"], label="cadence")
+    await stream._client.aclose()
+    stream._client = _RecordingClient({100: segment})  # ty: ignore[invalid-assignment]
+
+    generator = stream.stream()
+    try:
+        while stream.stats.bytes_out < len(segment) // 2:
+            await asyncio.wait_for(generator.__anext__(), timeout=10)
+    finally:
+        await generator.aclose()
+
+    assert stream.stats.target_duration == 10.0, (
+        "the playlist's cadence never reached the stats, so the reserve and "
+        "the listener watchdog cannot size themselves from it"
+    )
+    assert stream.stats.as_dict()["target_duration"] == 10.0
+
+
 async def test_the_pacer_is_told_the_audio_rate_not_the_download_rate(monkeypatch):
     """End to end through ``stream()``: the rate the pacer is handed.
 

@@ -79,11 +79,13 @@ def has_ffmpeg() -> bool:
     return True
 
 
-def build_hls(directory: Path, codec: str, seconds: int = 8) -> Path:
+def build_hls(directory: Path, codec: str, seconds: int = 8, hls_time: int = 2) -> Path:
     """Create a VOD HLS playlist with ffmpeg and return its path.
 
     The source uses the shipped default bitrate so the tests see the same kind
-    of stream a real radio does.
+    of stream a real radio does. ``hls_time`` is the segment cadence: the
+    reserve and the listener watchdog both size themselves from it, so a test
+    about either has to be able to choose it.
     """
     directory.mkdir(parents=True, exist_ok=True)
     playlist = directory / "index.m3u8"
@@ -106,7 +108,7 @@ def build_hls(directory: Path, codec: str, seconds: int = 8) -> Path:
             "-f",
             "hls",
             "-hls_time",
-            "2",
+            str(hls_time),
             "-hls_list_size",
             "0",
             "-hls_segment_filename",

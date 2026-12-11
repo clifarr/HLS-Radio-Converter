@@ -3,12 +3,12 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] - experimental tester build `2.4.5.dev1+pr.icecast`
+## [Unreleased] - experimental tester build `2.4.5.dev2+pr.icecast`
 
 **Not a release.** This entry describes the listener wire-compatibility test
 build for [issue #3](https://github.com/clifarr/HLS-Radio-Converter/issues/3).
 Before a merge or release, the maintainer replaces the experimental PEP 440
-version (`2.4.5.dev1+pr.icecast`) with the intended normal version and moves
+version (`2.4.5.dev2+pr.icecast`) with the intended normal version and moves
 this entry under that version.
 
 The live audio response now matches the observable HTTP behaviour of a stock
@@ -52,6 +52,25 @@ a change.
 
 ### Fixed
 
+- **A re-anchor no longer starts a reconnect loop on long-segment stations.**
+  Reported after a microwave test: once interference had forced a re-anchor,
+  the radio buffered, played and stopped over and over, and restarting the
+  channel did not clear it (only a power cycle did). Three causes, all measured
+  on the live service:
+  - The reserve dropped back to `preroll_seconds` once a wall-clock window
+    closed, although a listener served the start-up burst stays tens of seconds
+    behind the production edge for as long as it is connected. A rejoin logged
+    `reserve_pieces=18 primed=18` against a floor **475 KB (30 s)** behind the
+    edge, so ~20 s of audio vanished between two consecutive connections. The
+    reserve now keeps the burst's lag for good, and always holds at least two
+    segments of the station's `#EXT-X-TARGETDURATION`.
+  - The listener watchdog fired at 1.0 s of *release* gap on a station that
+    publishes every 10 s. The gaps that closed connections clustered at
+    **1.00-1.38 s** - jitter around a burst boundary. The effective threshold
+    is now at least half the station's cadence.
+  - The watchdog also fired with audio still queued (measured: gaps of 1.08 s,
+    1.46 s and 3.06 s with **18 pieces queued**). A listener with audio to play
+    is not starved, so the watchdog now requires an empty queue.
 - **No HTTP chunk framing reaches a radio.** The live body is connection-
   delimited on the wire; internal queue pieces and paced writes are unchanged.
 - **`HEAD` cannot allocate a pipeline.** It returns `405` (Icecast 2.4.4 returns

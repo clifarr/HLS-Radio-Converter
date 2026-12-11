@@ -48,7 +48,7 @@ For a successful live response on either URL shape:
 ```text
 HTTP/1.0 200 OK
 date: Thu, 10 Dec 2026 22:16:05 GMT
-Server: HLS-Radio-Converter/2.4.5.dev1+pr.icecast
+Server: HLS-Radio-Converter/2.4.5.dev2+pr.icecast
 Content-Type: audio/mpeg
 Cache-Control: no-cache, no-store
 Expires: Mon, 26 Jul 1997 05:00:00 GMT

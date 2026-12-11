@@ -796,7 +796,7 @@ def test_mime_override_reaches_the_wire(hls_server):
 
 # --------------------------------------------------------------------- versions
 def test_experimental_version_is_visible_everywhere(live_server):
-    assert __version__ == "2.4.5.dev1+pr.icecast"
+    assert __version__ == "2.4.5.dev2+pr.icecast"
 
     health = httpx.get(live_server + "/health", timeout=10).json()
     assert health["version"] == __version__
@@ -855,3 +855,210 @@ def test_startup_log_names_the_version_and_wire_profile():
         output = process.communicate(timeout=20)[0]
     assert __version__ in output
     assert "Icecast-compatible HTTP/1.0" in output
+
+
+# ------------------------------------------------------- live-cadence regression
+@dataclass
+class _LiveStation:
+    """A playlist that grows one segment per cadence, like a real live station.
+
+    A VOD fixture cannot reproduce this bug: it is consumed far faster than
+    realtime, so its listeners never see the burst-then-wait pattern that makes
+    a queue legitimately empty. This one advances in real time, which is what
+    puts a listener at the edge exactly once per cadence.
+    """
+
+    directory: Path
+    cadence: int
+    segments: int
+
+    def __post_init__(self) -> None:
+        self.started = time.time()
+        self._server: Optional[socketserver.ThreadingTCPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def _playlist(self) -> str:
+        published = int((time.time() - self.started) // self.cadence) + 3
+        published = min(published, self.segments)
+        first = max(0, published - 3)
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:3",
+            f"#EXT-X-TARGETDURATION:{self.cadence}",
+            f"#EXT-X-MEDIA-SEQUENCE:{first}",
+        ]
+        for index in range(first, published):
+            lines.append(f"#EXTINF:{self.cadence}.000,")
+            lines.append(f"seg{index}.ts")
+        return "\n".join(lines) + "\n"
+
+    def start(self) -> str:
+        station = self
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path.endswith(".m3u8"):
+                    body = station._playlist().encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                super().do_GET()
+
+            def log_message(self, format: str, *args: object) -> None:
+                """Silence the fixture's access log."""
+
+        self._server = socketserver.ThreadingTCPServer(
+            ("127.0.0.1", 0), partial(Handler, directory=str(self.directory))
+        )
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return f"http://127.0.0.1:{self._server.server_address[1]}/index.m3u8"
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+
+
+def test_a_re_anchored_radio_keeps_its_cushion_and_is_not_closed(tmp_path):
+    """The 2026-12-11 regression, end to end: re-anchor must not start a loop.
+
+    Reported after the microwave test: once interference had forced a
+    re-anchor, the radio buffered, played, and stopped over and over, and no
+    channel restart cleared it. Three things combined:
+
+    1. the reserve collapsed to ``preroll_seconds`` once a wall-clock window
+       closed, although the listener's start-up lag was still real, so a rejoin
+       was primed ~20 s further forward than where the radio had stopped;
+    2. on a station whose cadence is longer than the reserve, the queue then
+       emptied at the burst boundary - legitimately;
+    3. the listener watchdog fired at 1.0 s of *release* gap, below the
+       cadence, and even with pieces still queued. Each reconnect reproduced
+       the same shortfall, so it never recovered.
+
+    This test runs the real server against a live-cadence playlist, forces the
+    same re-anchor the retransmission watchdog forces, and requires the
+    listener to survive with a cushion. The re-anchor is triggered directly so
+    the test does not have to wait out a real interference event.
+    """
+    import uvicorn
+
+    from radioconv.api import create_app
+
+    cadence = 4
+    station = _LiveStation(tmp_path / "live", cadence=cadence, segments=24)
+    build_hls(station.directory, "mp3", seconds=cadence * 24, hls_time=cadence)
+    # build_hls writes an ENDLIST playlist; the handler ignores that file and
+    # generates a sliding one, so only the segments matter.
+    url = station.start()
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    settings = Settings(
+        host="127.0.0.1",
+        port=port,
+        log_level="WARNING",
+        linger_seconds=0.2,
+        stall_timeout=20.0,
+        preroll_seconds=float(cadence),
+        # The shipped default, deliberately: this is the threshold that fired
+        # at every burst boundary.
+        stall_reconnect_seconds=1.0,
+    )
+    app = create_app(settings)
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_level="critical",
+            loop="asyncio",
+            http=listener_wire_protocol(),
+            server_header=False,
+            timeout_graceful_shutdown=2,
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 20
+    while time.time() < deadline and not server.started:
+        time.sleep(0.05)
+    assert server.started
+
+    def buffered() -> Optional[float]:
+        try:
+            body = httpx.get(f"http://127.0.0.1:{port}/metrics.json", timeout=5).json()
+        except httpx.HTTPError:
+            return None
+        for detail in body["streams"]["details"]:
+            if detail.get("subscribers"):
+                return detail.get("buffered_seconds")
+        return None
+
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=20)
+        try:
+            sock.sendall(_get(_stream_path(url), headers={"Connection": "close"}))
+            sock.settimeout(0.5)
+
+            def read_for(seconds: float) -> tuple:
+                """Return (bytes, closed, zero_samples, samples)."""
+                got = 0
+                zero = 0
+                samples = 0
+                end = time.time() + seconds
+                while time.time() < end:
+                    try:
+                        chunk = sock.recv(65536)
+                    except socket.timeout:
+                        chunk = None
+                    if chunk == b"":
+                        return got, True, zero, samples
+                    if chunk:
+                        got += len(chunk)
+                    value = buffered()
+                    if value is not None:
+                        samples += 1
+                        if value == 0:
+                            zero += 1
+                    time.sleep(0.4)
+                return got, False, zero, samples
+
+            got_before, closed_before, _, _ = read_for(8)
+            assert not closed_before, "closed before any re-anchor: nothing was wrong yet"
+            assert got_before > 0
+
+            # What the retransmission watchdog does after interference: end
+            # the listener's response so the radio opens a fresh connection.
+            session = next(iter(app.state.manager.sessions.values()))
+            assert session.reanchor_listeners() >= 1
+            time.sleep(0.5)
+
+            # The radio reconnects by itself; this client does the same.
+            sock.close()
+            sock = socket.create_connection(("127.0.0.1", port), timeout=20)
+            sock.sendall(_get(_stream_path(url), headers={"Connection": "close"}))
+            sock.settimeout(0.5)
+            _, closed_after, zero_after, samples_after = read_for(16)
+        finally:
+            sock.close()
+
+        assert not closed_after, (
+            "the server closed the listener after the re-anchor, which is the "
+            "reconnect loop this test exists to prevent"
+        )
+        assert samples_after > 0, "no metrics were sampled after the re-anchor"
+        assert zero_after * 2 < samples_after, (
+            f"the rejoin's queue was empty in {zero_after} of {samples_after} "
+            f"samples on a {cadence} s-cadence station: the reserve is not "
+            "covering the cadence"
+        )
+    finally:
+        server.should_exit = True
+        thread.join(timeout=15)
+        station.stop()
