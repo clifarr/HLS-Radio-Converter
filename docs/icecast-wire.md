@@ -41,24 +41,86 @@ Icecast 2.5.0's source cross-check adds `Accept-Encoding: identity` and an
 machine (its `libigloo`/pthread build does not compile on current macOS), so the
 2.4.4 capture is the behavioural reference and 2.5.0 is source-inspected only.
 
+## A/B wire profiles (dev2)
+
+Two independent settings select the response shape. Both are read per
+response, so a change applies to the next listener without a restart; the
+startup log and every listener's `headers ready` line name the active profile.
+
+| Profile | `icy_extended_headers` | `icy_legacy_format` | What it tests |
+|---|---|---|---|
+| A | `false` | `false` | dev1's wire exactly: no station fields, ordinary `name: value` spacing |
+| B | `true` | `false` | station metadata alone |
+| C | `false` | `true` | serialization alone |
+| D (**default**) | `true` | `true` | both together |
+
+`icy_extended_headers` adds `icy-url`, `icy-genre` and `icy-pub`; it never
+suppresses the fields that were already sent. `icy_legacy_format` writes only
+the `icy-*` fields with no space after the colon (`icy-name:Radio 4`), which is
+how a stock Icecast serialises them; every other field keeps the standard
+`name: value` spacing. Turning it off uses h11's ordinary writer.
+
+To A/B a build, edit `/etc/radioconv/config.toml` (back it up first) and
+restart:
+
+```toml
+icy_extended_headers = true
+icy_legacy_format = true
+icy_url = "http://example.com/radio"   # optional; see below
+icy_genre = "Various"                  # optional
+```
+
+Remove those lines to return to the defaults. Removing them is also what a
+rollback to a build that predates them requires: an older version ignores
+unknown keys, but keeping the file minimal avoids confusion.
+
+### `icy-url` semantics
+
+`icy-url` is converter information, not a claimed station website. There is no
+per-station homepage in this service and it must not be derived from a source
+URL, which can carry credentials or signed query parameters. The default points
+at the project:
+
+```text
+icy-url:https://github.com/clifarr/HLS-Radio-Converter
+```
+
+It accepts only an absolute `http://` or `https://` URL with a host, no
+credentials, no query string, no fragment, no whitespace or control characters,
+and at most 200 characters. Invalid values are refused at load time rather than
+rewritten. A plain `http://` value is supported so firmware that dislikes
+`https://` can be tested on its own.
+
+`icy-genre` defaults to the neutral `Various`; nothing is inferred from a
+station's name. `icy-pub` is always `0`: this converter does not publish a
+listener mount to an Icecast directory.
+
 ## What this build sends
 
 For a successful live response on either URL shape:
 
+Default (profile D), captured from a raw socket:
+
 ```text
 HTTP/1.0 200 OK
-date: Thu, 10 Dec 2026 22:16:05 GMT
-Server: HLS-Radio-Converter/2.4.5.dev2+pr.icecast
+date: Fri, 11 Dec 2026 20:36:22 GMT
+Server: HLS-Radio-Converter/2.4.5.dev3+pr.icecast
 Content-Type: audio/mpeg
 Cache-Control: no-cache, no-store
 Expires: Mon, 26 Jul 1997 05:00:00 GMT
 Pragma: no-cache
-icy-name: BBC Radio Newcastle
-icy-description: HLS Radio Converter
-icy-br: 192
-icy-metaint: 16128
+icy-name:BBC Radio Newcastle
+icy-description:HLS Radio Converter
+icy-url:https://github.com/clifarr/HLS-Radio-Converter
+icy-genre:Various
+icy-pub:0
+icy-br:128
 Connection: close
 ```
+
+`icy-metaint` appears after `icy-br` when metadata is both enabled and
+requested. Note the missing space after each `icy-*` colon, and its presence on
+`Content-Type` and the rest.
 
 The body is raw audio, connection-delimited. `icy-metaint` appears only when
 both `icy_song_metadata` is enabled and the request sent `Icy-MetaData: 1`.
@@ -85,6 +147,65 @@ stays on ordinary HTTP/1.1 with chunked or content-length framing.
 | No `Accept-Encoding: identity`, `Allow` | Those are 2.5.0 additions, not present in the 2.4.4 reference. |
 | Header order | Semantically irrelevant; the block is built for readable conventional casing. |
 
+## Fresh reference captures (2026-12-11)
+
+Re-captured for this build, because a historical capture is not evidence about
+today's server.
+
+**Stock Icecast 2.4.4** (local, MP3 source) still serialises the forwarded ICY
+fields with no space after the colon - confirmed both on the wire and in
+`src/format.c` (`"icy-br:%u\r\n"`, `"icy-name:%s\r\n"`, `"icy-pub:%s\r\n"`).
+
+**SomaFM `groovesalad-128-mp3`** (the maintainer- and reporter-confirmed working
+control), fetched 2026-12-11 20:33 UTC. Note that this is Icecast-KH, and it
+uses a *space*:
+
+```text
+HTTP/1.0 200 OK
+Server: Icecast 2.4.0-kh22-Soma1.9
+Connection: Close
+...
+Content-Type: audio/mpeg
+icy-br: 128
+icy-genre: Ambient Chill
+icy-name: Groove Salad: a nicely chilled plate of ambient beats and grooves. [SomaFM]
+icy-notice1: <BR>This stream requires <a href="http://www.winamp.com/">Winamp</a><BR>
+icy-notice2: SHOUTcast Distributed Network Audio Server/Linux v1.9.5<BR>
+icy-pub: 0
+icy-url: http://somafm.com
+icy-metaint: 45000
+```
+
+Two things follow. The no-space form is stock Icecast's, not universal, so
+`icy_legacy_format` remains an experiment rather than a correctness fix.
+`icy-notice1`/`icy-notice2` are SomaFM's own Winamp/Shoutcast banners; they are
+not copied here, and a capture of the working control is not proof that they
+matter.
+
+SomaFM answers `403` to both `FSL IR2.11` and `FSL IR/0.1` user agents and to
+`curl`'s default, and `200` to a VLC user agent - so the radio's own client
+signature is not what makes the control work there.
+
+## Evidence from the reporter's captures
+
+`pure4.pcap` and `pure5.pcap` (393 and 488 packets) hold 18 and 20 HTTP
+exchanges. Reassembled here:
+
+- Requests come from `FSL IR2.11` (HTTP/1.0) and `FSL IR/0.1` (HTTP/1.1),
+  alternating, with `Connection: close` and no `Icy-MetaData`.
+- Every response was `HTTP/1.0 200 OK` with the dev1 header block.
+- The radio **read the headers and roughly 15-21 KB of audio** (about one
+  second at 128 kbit/s) before terminating: 33 RST and 5 FIN, median 15.7 ms
+  (HTTP/1.0) and 16.9 ms (HTTP/1.1) after the first response packet.
+- The audio it received decodes cleanly as **MP3 48 kHz stereo 128 kbit/s**.
+
+That last point is not a header problem. The working control is **44.1 kHz**
+MP3. A decoder that only handles 44.1 kHz would accept the headers, consume
+about a second of audio, fail to lock, and reset the connection - which is the
+observed shape. Sample rate is therefore a live hypothesis and is *not*
+addressed by this build: changing it is out of scope for the header experiment,
+and `sample_rate` in the config is the existing way to test it.
+
 ## Diagnostics
 
 Every stream attempt now logs a small, bounded set of lines:
@@ -98,13 +219,21 @@ listener … closed after 12.4s (312 KiB): client-disconnect
 ```
 
 `target` is reduced to scheme/host/path: query strings and userinfo are
-removed. Rejections are rate-limited per peer and reason (one line per minute,
+removed. A bounded, sanitized `ua=` field carries the client's User-Agent,
+because the two firmware signatures above are what distinguish the radio's two
+HTTP clients; the negotiated metadata flag is logged as a boolean rather than
+as a header dump. Rejections are rate-limited per peer and reason (one line per minute,
 with a suppressed count on the next one), so a reconnecting radio cannot flood
 the journal. Audio buffers are never logged.
 
 `access_log = true` still logs the full request path, including the encoded
 upstream URL and its query string, because that is what Uvicorn's access log is.
 Leave it off when sharing a journal publicly.
+
+The `closed after ...: client-disconnect` reason is the *default*: the response
+generator was cancelled without reaching an explicit end. It does not prove
+which side sent the first FIN or RST, and it is not evidence of that by itself -
+the packet captures above were needed to establish the radio's behaviour.
 
 `radioconv check --end-to-end` validates the pipeline, not the HTTP wire
 profile: it generates HLS and reads the output directly, without a listener

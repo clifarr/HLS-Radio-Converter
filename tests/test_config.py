@@ -298,3 +298,75 @@ def test_installer_writes_the_real_default():
     match = re.search(r'^\s*echo "bitrate = (\d+)"', text, re.MULTILINE)
     assert match is not None, "the installer no longer writes a bitrate"
     assert int(match.group(1)) == Settings().bitrate
+
+
+# ------------------------------------------------- ICY station header settings
+def test_the_icy_station_settings_default_to_the_combined_profile():
+    """dev2 ships profile D: full station headers, Icecast spacing.
+
+    Both switches exist so a tester can bisect the wire, not so an ordinary
+    install has to think about them. The defaults are therefore the combined
+    experiment, and the values are documented in docs/icecast-wire.md.
+    """
+    settings = Settings()
+    assert settings.icy_extended_headers is True
+    assert settings.icy_legacy_format is True
+    assert settings.icy_url == "https://github.com/clifarr/HLS-Radio-Converter"
+    assert settings.icy_genre == "Various"
+
+
+def test_icy_url_accepts_only_a_safe_absolute_homepage():
+    """The field goes into an unauthenticated response header.
+
+    Credentials, a query string or a fragment are either a leak or a mistake;
+    a relative URL is meaningless to a radio; control characters would be
+    header injection. All of them are refused rather than silently rewritten,
+    because a configuration error should be reported.
+    """
+    assert Settings(icy_url="http://example.com").icy_url == "http://example.com"
+    assert Settings(icy_url="  https://example.com/radio  ").icy_url == (
+        "https://example.com/radio"
+    )
+    assert Settings(icy_url="http://example.com:8000/radio").icy_url == (
+        "http://example.com:8000/radio"
+    )
+
+    for bad in (
+        "ftp://example.com/radio",
+        "/radio",
+        "example.com/radio",
+        "https://user:pass@example.com/radio",
+        "https://example.com/radio?token=secret",
+        "https://example.com/radio#frag",
+        "https://example.com/ra dio",
+        "https://example.com/ra\r\ndio",
+        "https://example.com:bad/radio",
+        "https:///" + "a" * 250,
+        "",
+    ):
+        with pytest.raises(ValidationError):
+            Settings(icy_url=bad)
+
+
+def test_icy_genre_is_a_short_single_line_label():
+    assert Settings(icy_genre="Jazz").icy_genre == "Jazz"
+    for bad in ("", "x" * 61, "Jazz\nX-Evil: 1", "Jazz\x00"):
+        with pytest.raises(ValidationError):
+            Settings(icy_genre=bad)
+
+
+def test_the_icy_switches_can_be_set_from_the_config_file(tmp_path):
+    """The documented way to A/B a tester build is the config file."""
+    config = tmp_path / "config.toml"
+    config.write_text(
+        "icy_extended_headers = false\n"
+        "icy_legacy_format = true\n"
+        'icy_url = "http://example.com/radio"\n'
+        'icy_genre = "Ambient"\n',
+        encoding="utf-8",
+    )
+    settings = Settings.load(str(config))
+    assert settings.icy_extended_headers is False
+    assert settings.icy_legacy_format is True
+    assert settings.icy_url == "http://example.com/radio"
+    assert settings.icy_genre == "Ambient"

@@ -78,7 +78,13 @@ from . import metrics as metrics_mod
 from .config import Settings, SettingsStore
 from .monitor import ResourceMonitor
 from .session import CapacityError, SessionManager, StreamSession
-from .wire import WIRE_PROFILE_ICECAST, WIRE_PROFILE_SCOPE_KEY
+from .wire import (
+    ICY_FORMAT_LEGACY,
+    ICY_FORMAT_STANDARD,
+    WIRE_ICY_FORMAT_SCOPE_KEY,
+    WIRE_PROFILE_ICECAST,
+    WIRE_PROFILE_SCOPE_KEY,
+)
 
 log = logging.getLogger(__name__)
 
@@ -120,6 +126,22 @@ def _header_safe(value: str) -> str:
     cleaned = value.replace("\r", " ").replace("\n", " ")
     cleaned = cleaned.encode("latin-1", "replace").decode("latin-1")
     return "".join(ch for ch in cleaned if ch == "\t" or ch >= " ")
+
+
+def _safe_user_agent(raw: str, limit: int = 48) -> str:
+    """A bounded, single-line User-Agent for the journal.
+
+    The two firmware signatures observed on the wire (``FSL IR2.11`` and
+    ``FSL IR/0.1``) are the reason this is logged at all: they tell a tester
+    which of the radio's HTTP clients produced a line. It is bounded and
+    stripped of control characters so a client cannot forge journal lines or
+    flood them, and it is never the whole header set.
+    """
+    cleaned = "".join(ch for ch in raw if ch >= " " and ch != "\x7f")
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return "-"
+    return cleaned[:limit]
 
 
 def _request_facts(request: Request) -> Tuple[str, str, str]:
@@ -191,6 +213,22 @@ def _log_rejection(
     )
 
 
+def _profile_name(extended: bool, legacy_format: bool) -> str:
+    """The A/B profile letter for a pair of switches, for one log line.
+
+    A = dev1's wire, B = station headers only, C = formatting only, D = both.
+    Naming it in the log is what makes a tester's journal excerpt answer the
+    question the experiment is asking.
+    """
+    if extended and legacy_format:
+        return "D"
+    if extended:
+        return "B"
+    if legacy_format:
+        return "C"
+    return "A"
+
+
 def _icy_bitrate(settings: Settings, session: StreamSession) -> Optional[int]:
     """The kbit/s figure to advertise as ``icy-br``, or ``None`` if unknown.
 
@@ -215,6 +253,9 @@ def _live_response_headers(
     label: str,
     bitrate: Optional[int],
     metaint: Optional[int],
+    icy_url: Optional[str] = None,
+    icy_genre: Optional[str] = None,
+    icy_pub: Optional[int] = None,
 ) -> List[Tuple[bytes, bytes]]:
     """The header block of a successful live-audio response.
 
@@ -224,9 +265,13 @@ def _live_response_headers(
     their conventional spelling, and matching it costs nothing here.
 
     Deliberately absent: ``Content-Length`` and ``Transfer-Encoding`` (the body
-    is connection-delimited), ``Accept-Ranges`` (there is nothing to seek),
-    ``icy-url`` (we have no public station URL to advertise), and ``icy-pub`` /
-    ``icy-genre`` (we do not know, and inventing them would be a lie).
+    is connection-delimited) and ``Accept-Ranges`` (there is nothing to seek).
+
+    ``icy_url``, ``icy_genre`` and ``icy_pub`` are optional and supplied only by
+    the extended profile (``Settings.icy_extended_headers``). They are a
+    controlled experiment for firmware that may expect a conventional mount's
+    full header set; see ``docs/icecast-wire.md``. The ``icy_url`` there is
+    converter information, never a claimed station website.
     """
     headers: List[Tuple[bytes, bytes]] = [
         (b"Server", f"HLS-Radio-Converter/{__version__}".encode("ascii")),
@@ -238,6 +283,12 @@ def _live_response_headers(
         (b"icy-name", _header_safe(label or "HLS Radio")[:MAX_NAME_LENGTH].encode("latin-1")),
         (b"icy-description", b"HLS Radio Converter"),
     ]
+    if icy_url is not None:
+        headers.append((b"icy-url", _header_safe(icy_url).encode("latin-1")))
+    if icy_genre is not None:
+        headers.append((b"icy-genre", _header_safe(icy_genre).encode("latin-1")))
+    if icy_pub is not None:
+        headers.append((b"icy-pub", str(icy_pub).encode("ascii")))
     if bitrate is not None:
         headers.append((b"icy-br", str(bitrate).encode("ascii")))
     if metaint is not None:
@@ -1704,7 +1755,7 @@ async def _stream(
 
     log.info(
         "listener %s subscribed: client=%s target=%s method=%s http=%s route=%s "
-        "metadata=%s wire=%s",
+        "metadata=%s wire=%s ua=%s",
         subscriber.id,
         client,
         _redacted_target(primary_url, label),
@@ -1713,6 +1764,7 @@ async def _stream(
         route,
         "yes" if wants_metadata else "no",
         WIRE_PROFILE_ICECAST,
+        _safe_user_agent(user_agent),
         extra={"session": session.id},
     )
 
@@ -1769,23 +1821,39 @@ async def _stream(
         # "garbled title and glitching audio, forever".  The header and the
         # body must agree, so both use this one value.
         metaint = icy_metaint_for_frame(session.frame_size)
+    # The two independent A/B switches, read per response so a saved-settings
+    # change applies to the next listener without a restart. `icy_url` and
+    # `icy_genre` are only consulted when the extended set is on.
+    extended = session_settings.icy_extended_headers
+    legacy_format = session_settings.icy_legacy_format
     headers = _live_response_headers(
         media_type=media_type,
         label=label,
         bitrate=_icy_bitrate(session_settings, session),
         metaint=metaint,
+        icy_url=session_settings.icy_url if extended else None,
+        icy_genre=session_settings.icy_genre if extended else None,
+        icy_pub=0 if extended else None,
     )
-    # The marker lives in the ASGI scope, not in a header: the protocol adapter
-    # in `radioconv.wire_h11` reads it when it serializes this response and
-    # switches to the HTTP/1.0 connection-close profile. It can never reach a
-    # client, and an unmarked response (health, settings, errors) is untouched.
+    # The markers live in the ASGI scope, not in headers: the protocol adapter
+    # in `radioconv.wire_h11` reads them when it serializes this response and
+    # switches to the HTTP/1.0 connection-close profile (and, separately, to
+    # the no-space ICY formatting). They can never reach a client, and an
+    # unmarked response (health, settings, errors) is untouched.
     request.scope[WIRE_PROFILE_SCOPE_KEY] = WIRE_PROFILE_ICECAST
+    request.scope[WIRE_ICY_FORMAT_SCOPE_KEY] = (
+        ICY_FORMAT_LEGACY if legacy_format else ICY_FORMAT_STANDARD
+    )
     log.info(
-        "listener %s headers ready in %.2fs (wire=%s, content-type=%s%s)",
+        "listener %s headers ready in %.2fs (wire=%s, content-type=%s, "
+        "profile=%s, extended=%s, legacy-format=%s%s)",
         subscriber.id,
         time.monotonic() - started,
         WIRE_PROFILE_ICECAST,
         media_type,
+        _profile_name(extended, legacy_format),
+        "on" if extended else "off",
+        "on" if legacy_format else "off",
         f", icy-metaint={metaint}" if metaint is not None else "",
         extra={"session": session.id},
     )
@@ -1806,8 +1874,15 @@ async def _stream(
             initial_burst=session_settings.initial_burst_seconds,
         )
         # Why this connection ended, for the one diagnostic line at the bottom.
-        # The default covers the common case: the radio closed its end and the
-        # generator was cancelled, so none of the explicit returns ran.
+        #
+        # "client-disconnect" is the *default*, and it means only that this
+        # generator was cancelled without reaching one of the explicit returns
+        # below - the peer stopped reading, or the response was torn down
+        # around us. It is NOT proof of who sent the first FIN or RST: the
+        # server's own shutdown and a transport error look the same from here.
+        # The captures behind issue #3 show the radio sending RST after reading
+        # part of the stream, which is consistent with this label but was
+        # established from packets, not from this log line.
         close_reason = "client-disconnect"
         first_audio = True
         try:

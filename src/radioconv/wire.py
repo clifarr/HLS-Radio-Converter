@@ -20,3 +20,17 @@ WIRE_PROFILE_SCOPE_KEY = "radioconv.wire_profile"
 #: The conventional Icecast 2.4.4 listener profile: an HTTP/1.0 status line
 #: with a connection-delimited body (no chunking, no Content-Length).
 WIRE_PROFILE_ICECAST = "icecast"
+
+#: Scope key selecting how the live response's ``icy-*`` fields are written.
+#:
+#: Separate from the profile marker above because the two are independent: a
+#: response can be a live Icecast-profile stream while still using ordinary
+#: ``name: value`` spacing. Never a header, so it cannot reach a client.
+WIRE_ICY_FORMAT_SCOPE_KEY = "radioconv.icy_format"
+
+#: Write ``icy-*`` fields with no space after the colon, as a stock Icecast
+#: does (``icy-name:Radio 4``).
+ICY_FORMAT_LEGACY = "legacy"
+
+#: Write every field with the ordinary ``name: value`` spacing (h11's writer).
+ICY_FORMAT_STANDARD = "standard"

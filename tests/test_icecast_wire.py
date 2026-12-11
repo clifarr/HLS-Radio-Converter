@@ -46,6 +46,7 @@ class RawResponse:
     headers: List[Tuple[str, str]]
     body: bytes
     closed: bool
+    raw_header: bytes = b""
 
     def header(self, name: str) -> Optional[str]:
         wanted = name.lower()
@@ -136,7 +137,7 @@ def raw_request(
                 closed = True
                 break
             body += chunk
-        return RawResponse(lines[0], headers, body, closed)
+        return RawResponse(lines[0], headers, body, closed, head + sep)
     finally:
         if close_after:
             sock.close()
@@ -248,9 +249,18 @@ def test_live_response_is_http10_and_connection_delimited(live_server, hls_serve
     assert response.header("content-length") is None
     assert response.header("trailer") is None
     assert response.header("accept-ranges") is None
-    assert response.header("icy-url") is None
-    assert response.header("icy-pub") is None
-    assert response.header("icy-genre") is None
+
+    # Profile D is the default: the full station header set, written with
+    # Icecast's no-space formatting. `icy-url` is converter information, not a
+    # claimed station website - see docs/icecast-wire.md.
+    assert response.header("icy-url") == "https://github.com/clifarr/HLS-Radio-Converter"
+    assert response.header("icy-genre") == "Various"
+    assert response.header("icy-pub") == "0"
+    raw = response.raw_header
+    assert b"\r\nicy-name:" in raw and b"\r\nicy-name: " not in raw, (
+        "the ICY fields are not in Icecast's no-space form"
+    )
+    assert b"\r\nContent-Type: " in raw, "an ordinary field lost its standard spacing"
 
     assert _audio_starts_on_a_frame(response.body)
     assert b"\r\n0\r\n\r\n" not in response.body, "an HTTP chunk terminator reached the radio"
@@ -796,7 +806,7 @@ def test_mime_override_reaches_the_wire(hls_server):
 
 # --------------------------------------------------------------------- versions
 def test_experimental_version_is_visible_everywhere(live_server):
-    assert __version__ == "2.4.5.dev2+pr.icecast"
+    assert __version__ == "2.4.5.dev3+pr.icecast"
 
     health = httpx.get(live_server + "/health", timeout=10).json()
     assert health["version"] == __version__
@@ -1062,3 +1072,156 @@ def test_a_re_anchored_radio_keeps_its_cushion_and_is_not_closed(tmp_path):
         server.should_exit = True
         thread.join(timeout=15)
         station.stop()
+
+
+# ------------------------------------------------------------ A/B wire profiles
+#: The two firmware User-Agents observed on the wire in issue #3's captures.
+FIRMWARE_USER_AGENTS = ("FSL IR2.11", "FSL IR/0.1")
+
+#: ``(extended, legacy) -> (letter, icy-url present, no-space ICY)``
+PROFILES = {
+    (False, False): ("A", False, False),
+    (True, False): ("B", True, False),
+    (False, True): ("C", False, True),
+    (True, True): ("D", True, True),
+}
+
+
+def _profile_settings(extended: bool, legacy: bool) -> Settings:
+    return Settings(
+        host="127.0.0.1",
+        log_level="WARNING",
+        linger_seconds=0.2,
+        stall_timeout=15.0,
+        icy_extended_headers=extended,
+        icy_legacy_format=legacy,
+        # A plain HTTP homepage, so the fallback and an explicit override are
+        # both exercised rather than only the https default.
+        icy_url="http://example.com/radio",
+    )
+
+
+@pytest.mark.parametrize("extended,legacy", list(PROFILES))
+@pytest.mark.parametrize("version,with_host", [("HTTP/1.0", False), ("HTTP/1.1", True)])
+@pytest.mark.parametrize("route", ["query", "compat"])
+def test_each_ab_profile_writes_the_expected_wire_bytes(  # noqa: PLR0917 - pytest fixtures
+    hls_server, extended, legacy, version, with_host, route
+):
+    """All four profiles, both URL shapes, both HTTP versions, both firmwares.
+
+    The assertions are on raw bytes, not on a parsed header dictionary: the
+    whole point of the formatting switch is the byte between the colon and the
+    value, and every normal client hides it.
+    """
+    aac_url, _ = hls_server
+    letter, expect_url, expect_compact = PROFILES[(extended, legacy)]
+    path = _stream_path(aac_url) if route == "query" else "/" + quote(aac_url, safe="")
+
+    with serving(_profile_settings(extended, legacy)) as base:
+        for agent in FIRMWARE_USER_AGENTS:
+            lines = [f"GET {path} {version}"]
+            if with_host:
+                lines.append("Host: radio.local:8123")
+            lines.append(f"User-Agent: {agent}")
+            lines.append("")
+            lines.append("")
+            response = raw_request(
+                _port(base), "\r\n".join(lines).encode("latin-1"), body_at_least=20_000
+            )
+
+            assert response.status_line == "HTTP/1.0 200 OK", f"profile {letter}"
+            raw = response.raw_header
+            assert raw.endswith(b"\r\n\r\n") and raw.count(b"\r\n\r\n") == 1, (
+                f"profile {letter}: expected exactly one header terminator"
+            )
+
+            # The new station fields appear only in the extended profiles.
+            assert (response.header("icy-url") is not None) is expect_url, (
+                f"profile {letter}: icy-url presence is wrong"
+            )
+            assert (response.header("icy-genre") is not None) is expect_url
+            assert (response.header("icy-pub") is not None) is expect_url
+            if expect_url:
+                assert response.header("icy-url") == "http://example.com/radio"
+                assert response.header("icy-genre") == "Various"
+                assert response.header("icy-pub") == "0"
+            # Pre-existing fields are never suppressed by the extended switch.
+            assert response.header("icy-name")
+            assert response.header("icy-description") == "HLS Radio Converter"
+
+            # The separator is the experiment: byte-exact, per field.
+            icy_lines = [ln for ln in raw.split(b"\r\n") if ln.lower().startswith(b"icy-")]
+            assert icy_lines, f"profile {letter}: no ICY fields at all"
+            for line in icy_lines:
+                if expect_compact:
+                    assert b": " not in line, (
+                        f"profile {letter}: {line!r} has a space after the colon "
+                        "in legacy formatting mode"
+                    )
+                else:
+                    assert b": " in line, f"profile {letter}: {line!r} lacks the standard space"
+            ordinary = [ln for ln in raw.split(b"\r\n") if ln.lower().startswith(b"content-type")]
+            assert ordinary and all(b": " in ln for ln in ordinary), (
+                f"profile {letter}: an ordinary header lost its standard spacing"
+            )
+
+            # Framing is identical in every profile.
+            assert response.header("transfer-encoding") is None
+            assert response.header("content-length") is None
+            assert b"0\r\n\r\n" not in response.body[-8:]
+            assert _audio_starts_on_a_frame(response.body)
+            # The internal markers never reach a client.
+            assert b"radioconv.wire_profile" not in raw
+            assert b"radioconv.icy_format" not in raw
+            assert b"legacy" not in raw.lower()
+
+
+def test_the_default_profile_is_d_and_the_startup_log_names_it():
+    """The shipped default is the combined profile, and it says so.
+
+    A tester's journal excerpt has to answer "which profile was that?" without
+    cross-referencing a config file.
+    """
+    assert Settings().icy_extended_headers is True
+    assert Settings().icy_legacy_format is True
+
+    import sys
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "radioconv",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--log-level",
+            "INFO",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                if httpx.get(f"http://127.0.0.1:{port}/health", timeout=1).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        else:  # pragma: no cover
+            raise AssertionError("the server did not start")
+    finally:
+        process.terminate()
+        output = process.communicate(timeout=20)[0]
+
+    assert "profile D" in output
+    assert "icy_extended_headers=on" in output
+    assert "icy_legacy_format=on" in output

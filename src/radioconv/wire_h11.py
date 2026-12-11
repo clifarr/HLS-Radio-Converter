@@ -41,8 +41,11 @@ This adapter is deliberately narrow:
 Version support
 ---------------
 The private h11 pieces used here (``WRITERS``, ``write_any_response``,
-``write_headers``, ``DEFAULT_MAX_INCOMPLETE_EVENT_SIZE``) are present in h11
-0.14 through 0.16 and are pinned in ``pyproject.toml``.  Uvicorn's
+``write_headers``, ``DEFAULT_MAX_INCOMPLETE_EVENT_SIZE``, and
+``Headers._full_items`` for the byte-exact ICY writer) are present in h11 0.14
+through 0.16 and are pinned in ``pyproject.toml``. ``_full_items`` is only read,
+and only to preserve each field's raw spelling and value bytes; h11 has already
+validated them, so no header can reach the wire unvalidated.  Uvicorn's
 ``H11Protocol`` has exposed the same constructor and ``conn``/``scope``
 attributes since 0.27, which is the project's existing floor.  Both are
 exercised by ``tests/test_icecast_wire.py``.
@@ -58,10 +61,42 @@ from h11._state import SERVER
 from h11._writers import WRITERS, write_any_response, write_headers
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
-from .wire import WIRE_PROFILE_ICECAST, WIRE_PROFILE_SCOPE_KEY
+from .wire import (
+    ICY_FORMAT_LEGACY,
+    WIRE_ICY_FORMAT_SCOPE_KEY,
+    WIRE_PROFILE_ICECAST,
+    WIRE_PROFILE_SCOPE_KEY,
+)
 
 
-def _write_http10_response(response: h11.Response, write: Callable[[bytes], Any]) -> None:
+def _write_icy_headers(headers: Any, write: Callable[[bytes], Any]) -> None:
+    """Write *headers* with Icecast's no-space ``icy-*`` formatting.
+
+    A stock Icecast emits its forwarded station fields as ``icy-name:Radio 4``
+    - no space after the colon. h11's writer always inserts one, and the value
+    is a legal HTTP field either way (RFC 9112 allows optional whitespace), so
+    this is a compatibility experiment rather than a correctness fix.
+
+    Only the separator differs, and only for names h11 has already validated
+    and normalised: the raw spelling is preserved for every field, the value
+    bytes are passed through untouched, and h11 has already rejected CR, LF
+    and anything else that could split a response. Nothing here re-parses or
+    rewrites a value.
+    """
+    for raw_name, name, value in headers._full_items:
+        if name.startswith(b"icy-"):
+            write(b"%s:%s\r\n" % (raw_name, value))
+        else:
+            write(b"%s: %s\r\n" % (raw_name, value))
+    write(b"\r\n")
+
+
+def _write_http10_response(
+    response: h11.Response,
+    write: Callable[[bytes], Any],
+    *,
+    legacy_icy_format: bool = False,
+) -> None:
     """Serialize *response* with an ``HTTP/1.0`` status line.
 
     The reason phrase is the one Uvicorn supplied (``OK`` for 200), so the
@@ -70,7 +105,10 @@ def _write_http10_response(response: h11.Response, write: Callable[[bytes], Any]
     """
     status = str(response.status_code).encode("ascii")
     write(b"HTTP/1.0 " + status + b" " + response.reason + b"\r\n")
-    write_headers(response.headers, write)
+    if legacy_icy_format:
+        _write_icy_headers(response.headers, write)
+    else:
+        write_headers(response.headers, write)
 
 
 class _IcecastConnection(h11.Connection):
@@ -91,6 +129,11 @@ class _IcecastConnection(h11.Connection):
         """Is the response currently being serialized a marked live stream?"""
         scope = getattr(self._protocol, "scope", None)
         return bool(scope) and scope.get(WIRE_PROFILE_SCOPE_KEY) == WIRE_PROFILE_ICECAST
+
+    def _legacy_icy_format(self) -> bool:
+        """Should this response's ``icy-*`` fields use Icecast's spacing?"""
+        scope = getattr(self._protocol, "scope", None)
+        return bool(scope) and scope.get(WIRE_ICY_FORMAT_SCOPE_KEY) == ICY_FORMAT_LEGACY
 
     def _clean_up_response_headers_for_sending(self, response: h11.Response) -> h11.Response:
         # h11 chooses the body framing from ``their_http_version``.  Telling it
@@ -135,7 +178,7 @@ class _IcecastConnection(h11.Connection):
 
     def _write_response(self, response: h11.Response, write: Callable[[bytes], Any]) -> None:
         if self._icecast_profile() and response.status_code == 200:
-            _write_http10_response(response, write)
+            _write_http10_response(response, write, legacy_icy_format=self._legacy_icy_format())
         else:
             write_any_response(response, write)
 

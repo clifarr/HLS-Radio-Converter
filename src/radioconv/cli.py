@@ -184,7 +184,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     # Import late: keep startup import cost (and thus cold-start latency) low.
     import uvicorn
 
-    from .api import create_app
+    from .api import _profile_name, create_app
     from .wire_h11 import listener_wire_protocol
 
     # A flag on the command line outranks anything the settings page can save, so
@@ -198,6 +198,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
     log.info("radioconv %s", __version__)
     log.info(
         "listener wire profile: Icecast-compatible HTTP/1.0 (h11, connection-close, no chunking)"
+    )
+    log.info(
+        "listener station headers: profile %s (icy_extended_headers=%s, icy_legacy_format=%s)",
+        _profile_name(settings.icy_extended_headers, settings.icy_legacy_format),
+        "on" if settings.icy_extended_headers else "off",
+        "on" if settings.icy_legacy_format else "off",
     )
     log.info("listening on http://%s:%d", settings.host, settings.port)
     # The bitrate is named only where it applies, for the same reason the

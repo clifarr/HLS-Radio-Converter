@@ -3,12 +3,12 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] - experimental tester build `2.4.5.dev2+pr.icecast`
+## [Unreleased] - experimental tester build `2.4.5.dev3+pr.icecast`
 
 **Not a release.** This entry describes the listener wire-compatibility test
 build for [issue #3](https://github.com/clifarr/HLS-Radio-Converter/issues/3).
 Before a merge or release, the maintainer replaces the experimental PEP 440
-version (`2.4.5.dev2+pr.icecast`) with the intended normal version and moves
+version (`2.4.5.dev3+pr.icecast`) with the intended normal version and moves
 this entry under that version.
 
 The live audio response now matches the observable HTTP behaviour of a stock
@@ -19,6 +19,20 @@ a change.
 
 ### Added
 
+- **The full station header set, behind two independent A/B switches.**
+  `icy_extended_headers` (default on) adds `icy-url`, `icy-genre` and
+  `icy-pub`; `icy_legacy_format` (default on) writes the `icy-*` fields with no
+  space after the colon, as a stock Icecast does. Together they are profile D;
+  A/B/C isolate the two changes for a tester bisecting a playback failure. The
+  startup log and each listener's `headers ready` line name the active profile.
+- **`icy_url` and `icy_genre` settings.** `icy-url` defaults to the project
+  URL - converter information, never a claimed station website - and accepts
+  only a safe absolute `http(s)://` URL: no credentials, query, fragment,
+  whitespace or control characters. `icy-genre` defaults to the neutral
+  `Various`.
+- **A bounded `ua=` field** in the subscription log, because the two firmware
+  User-Agents observed in the field (`FSL IR2.11`, `FSL IR/0.1`) are what
+  distinguish the radio's two HTTP clients.
 - **A conventional Icecast-style listener response.** Both URL shapes now send
   `HTTP/1.0 200 OK` with `Connection: close`, no `Transfer-Encoding`, no
   `Content-Length` and raw audio until the connection closes. The response is
