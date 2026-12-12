@@ -73,6 +73,7 @@ import pathlib
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -841,8 +842,9 @@ class Session:
 
     def archive(self, extra: List[pathlib.Path]) -> pathlib.Path:
         target = self.directory / "relay-probe-results.tar.gz"
+        captures = sorted(self.directory.glob("*.pcap*"))
         with tarfile.open(target, "w:gz") as tar:
-            for path in [self.jsonl, self.console_path, *extra]:
+            for path in [self.jsonl, self.console_path, *extra, *captures]:
                 if path.exists():
                     tar.add(path, arcname=path.name)
         return target
@@ -1263,7 +1265,9 @@ def _write_reporter_files(session: Session, cases: List[Case]) -> List[pathlib.P
         "Mark each case: plays / fails / skipped. If it plays, say whether you\n"
         "actually heard sound, and for how long.\n\n"
         + "\n".join(f"{case.case_id}  {case.path:<22} __________" for case in cases)
-        + "\n\nDid Airable even reach the probe? (yes / no / unsure): \n",
+        + "\n\nDid Airable even reach the probe? (yes / no / unsure): \n"
+        "Did you make a tcpdump capture? Drop the .pcap in this folder before\n"
+        "stopping the probe and it is added to the archive: \n",
         encoding="utf-8",
     )
     return [summary, template]
@@ -1343,8 +1347,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("\nReady. Add these to Airable (the case labels help match results):\n")
         for case in ready_cases:
             print(f"  {case.case_id}  http://{addresses[0]}:{args.port}{case.path}")
+        radio = args.radio_ip or "<radio-ip>"
+        iface = "any" if sys.platform.startswith("linux") else "en0"
         print(f"\n  status page: http://{addresses[0]}:{args.port}/status")
-        print("\nStop with Ctrl+C; a results archive is written on exit.\n", flush=True)
+        print(
+            "\nOptional capture, in a second terminal (tcpdump needs root):\n"
+            f"  sudo tcpdump -i {iface} -s 0 -w {session.directory}/radio.pcap host {radio}\n"
+            "Not required, and nothing breaks without it. If you make one it is added\n"
+            "to the archive. It contains the radio's requests, this machine's IP and\n"
+            "some audio, so check it before attaching it to a public issue.\n"
+        )
+        print("Stop with Ctrl+C; a results archive is written on exit.\n", flush=True)
         session.record(
             {
                 "event": "matrix",

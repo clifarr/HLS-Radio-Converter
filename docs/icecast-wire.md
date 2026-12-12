@@ -138,8 +138,9 @@ stays on ordinary HTTP/1.1 with chunked or content-length framing.
 | `Server: HLS-Radio-Converter/<version>` | We do not spoof Icecast's identity. |
 | `date` (lower-case) appears first, from Uvicorn | Dynamic, and owned by the HTTP server. |
 | `Connection: close` value is lower-case | h11 normalizes the token; values are case-insensitive. |
-| No `icy-pub`, `icy-metadata`, `icy-genre` | We do not know them; inventing public status or genre would be false. |
-| No `icy-url` | There is no safe public station URL; upstream URLs may contain credentials or signed query strings. |
+| `icy-url` is the project URL by default, not a station website | There is no safe public station URL; upstream URLs may contain credentials or signed query strings. `icy_url` overrides it with any safe absolute `http(s)://` URL. |
+| `icy-pub` is always `0`, `icy-genre` defaults to `Various` | We do not publish a listener mount and we do not know the station's genre; inventing either would be false. |
+| No `icy-metadata` request echo | The response advertises `icy-metaint` only when metadata was negotiated, which is the part a client acts on. |
 | `icy-br` may be absent | Better than claiming a configured transcode rate for a forwarded stream. |
 | Metadata interval `16128`, not `16000` | A whole number of audio frames and Shoutcast 16-byte blocks, so a block never splits a frame. The header and body agree. |
 | `HEAD` / unsupported methods → `405` | Icecast 2.4.4 returns `400`. `405` is the correct status for a resource with no HEAD representation; neither starts a pipeline. |
@@ -185,6 +186,39 @@ matter.
 SomaFM answers `403` to both `FSL IR2.11` and `FSL IR/0.1` user agents and to
 `curl`'s default, and `200` to a VLC user agent - so the radio's own client
 signature is not what makes the control work there.
+
+**Re-measured 2026-12-12 19:14 UTC** by `scripts/relay-probe.py`, because the
+control is a live third-party service and the capture above is not evidence
+about today's edge:
+
+```text
+HTTP/1.1 200 OK
+Server: Icecast 2.4.0-kh22-Soma1.13
+Pragma: no-cache
+Expires: Thu, 19 Nov 1981 08:52:00 GMT
+Cache-Control: no-store, no-cache, private
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Headers: *
+Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS
+date: Sat, 12 Dec 2026 19:14:43 GMT
+Content-Type: audio/mpeg
+icy-br: 128
+icy-genre: Ambient Chill
+icy-name: Groove Salad: a nicely chilled plate of ambient beats and grooves. [SomaFM]
+icy-notice1: <BR>This stream requires <a href="http://www.winamp.com/">Winamp</a><BR>
+icy-notice2: SHOUTcast Distributed Network Audio Server/Linux v1.9.5<BR>
+icy-pub: 0
+icy-url: http://somafm.com
+Connection: close
+```
+
+The control has moved from `Soma1.9` to `Soma1.13`, from `HTTP/1.0` to
+`HTTP/1.1`, and from `Connection: Close` to `Connection: close`. The working
+radio plays a mount whose status line is `HTTP/1.1`, so the status-line version
+is demonstrably not what the firmware requires in general - which is why S4
+exists as a separate case rather than an assumption. The probe records the
+version it actually got for each session instead of hard-coding one; the
+`upstream` block in its JSONL is the authoritative record for a given run.
 
 ## Evidence from the reporter's captures
 
@@ -279,6 +313,26 @@ which is the only artefact needed to diagnose a case remotely.
 The probe is a diagnostic, not a feature. It proxies somebody else's stream, it
 is unauthenticated, it has no rate limiting worth relying on, and it must not be
 installed as part of the service or exposed to the internet.
+
+### Optional: a genuine Icecast control
+
+The probe's S1-S4 cases reuse a real station's response, which is close to a
+stock Icecast but is not one. If a result is ambiguous and the reporter is
+comfortable running a second service, a real Icecast mount on an unused port is
+the strongest control. This is optional; the primary matrix needs no Icecast.
+
+```bash
+# any spare machine or the Pi; nothing is installed system-wide
+icecast -c /path/to/icecast.xml -b    # <listen-socket><port>8000</port>
+ffmpeg -re -i fixture.mp3 -c copy -f mp3 \
+    -content_type audio/mpeg icecast://source:hackme@127.0.0.1:8000/control.mp3
+```
+
+Point VLC or FFplay at `http://<host>:8000/control.mp3` first: if that does not
+play, the control is not valid and the radio result means nothing. Do not edit
+`/etc/icecast*`, do not expose the source or admin credentials, and stop the
+service afterwards - the probe never starts, stops or reconfigures anything on
+its own.
 
 ## Diagnostics
 

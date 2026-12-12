@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 from types import ModuleType
-from typing import Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 import pytest
 
@@ -537,17 +537,28 @@ def test_the_status_page_lists_every_case(probe_server):
         assert case_id.encode() in page
 
 
+def _records(fixture: _ServerFixture, event: str) -> List[Dict[str, Any]]:
+    """Read the JSONL until *event* appears; records are written after the reply."""
+    deadline = time.monotonic() + 5.0
+    while True:
+        lines = fixture.session.jsonl.read_text().splitlines()
+        records = [__import__("json").loads(line) for line in lines]
+        matching = [record for record in records if record.get("event") == event]
+        if matching or time.monotonic() > deadline:
+            return matching
+        time.sleep(0.02)
+
+
 def test_every_attempt_is_recorded_with_sanitised_fields(probe_server):
     probe_server.request(_get("/soma.mp3", headers={"User-Agent": "FSL IR/0.1"}))
     probe_server.request(_get("/nope.mp3"), read_bytes=1)
-    lines = probe_server.session.jsonl.read_text().splitlines()
-    records = [__import__("json").loads(line) for line in lines]
+    records = _records(probe_server, "stream") + _records(probe_server, "not-found")
     stream = next(r for r in records if r.get("event") == "stream")
     assert stream["case"] == "S1"
     assert stream["user_agent"] == "FSL IR/0.1"
     assert stream["header_bytes"] > 0
     assert "time_to_first_write_ms" in stream
-    assert any(r.get("event") == "not-found" for r in records)
+    assert _records(probe_server, "not-found"), "an unknown path must be recorded"
     # Nothing that could leak a credential or a token.
     for record in records:
         text = __import__("json").dumps(record)
@@ -604,3 +615,21 @@ def _request_port(port: int, raw: bytes) -> bytes:
         pass
     sock.close()
     return data
+
+
+def test_a_capture_dropped_in_the_results_folder_joins_the_archive(probe, tmp_path):
+    """A tcpdump file left beside the results must travel with them."""
+    session = probe.Session(tmp_path, echo=False)
+    capture = session.directory / "radio.pcap"
+    capture.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 32)
+    template = session.directory / "results.txt"
+    template.write_text("S1 plays\n", encoding="utf-8")
+    try:
+        archive = session.archive([template])
+        with __import__("tarfile").open(archive) as tar:
+            names = tar.getnames()
+    finally:
+        session.close()
+    assert "radio.pcap" in names
+    assert "results.txt" in names
+    assert "console.log" in names
