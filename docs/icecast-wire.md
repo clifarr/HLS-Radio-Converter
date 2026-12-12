@@ -41,7 +41,7 @@ Icecast 2.5.0's source cross-check adds `Accept-Encoding: identity` and an
 machine (its `libigloo`/pthread build does not compile on current macOS), so the
 2.4.4 capture is the behavioural reference and 2.5.0 is source-inspected only.
 
-## A/B wire profiles (dev2)
+## A/B wire profiles
 
 Two independent settings select the response shape. Both are read per
 response, so a change applies to the next listener without a restart; the
@@ -228,10 +228,13 @@ exchanges. Reassembled here:
 - Requests come from `FSL IR2.11` (HTTP/1.0) and `FSL IR/0.1` (HTTP/1.1),
   alternating, with `Connection: close` and no `Icy-MetaData`.
 - Every response was `HTTP/1.0 200 OK` with the dev1 header block.
-- The radio **read the headers and roughly 15-21 KB of audio** (about one
-  second at 128 kbit/s) before terminating: 33 RST and 5 FIN, median 15.7 ms
-  (HTTP/1.0) and 16.9 ms (HTTP/1.1) after the first response packet.
-- The audio it received decodes cleanly as **MP3 48 kHz stereo 128 kbit/s**.
+- The converter **transmitted the headers and roughly 15-21 KB of audio**
+  (about one second at 128 kbit/s) before the connection ended: 33 RST and 5
+  FIN, median 15.7 ms (HTTP/1.0) and 16.9 ms (HTTP/1.1) after the first
+  response packet. Only a capture can show how much of that was ACKed, and the
+  captures record transmission, not application-level consumption; a radio can
+  stop reading well before the server stops writing.
+- That audio decodes cleanly as **MP3 48 kHz stereo 128 kbit/s**.
 
 That last point is not a header problem. The working control is **44.1 kHz**
 MP3, so a decoder that only handled 44.1 kHz would accept the headers, consume
@@ -259,53 +262,91 @@ python3 scripts/relay-probe.py --port 8124
 
 It warms one upstream connection (the reporter's working SomaFM control) and
 one converter connection, validates that both really carry MP3 frames, and only
-then prints the URLs to type into the radio:
+then prints the URLs to type into the radio. The primary cases come first; the
+optional ones are only worth testing once a primary case plays, or when the
+primary result is ambiguous:
 
 ```text
-  S1  http://192.168.1.82:8124/soma.mp3
-  S2  http://192.168.1.82:8124/converter.mp3
-  S3  http://192.168.1.82:8124/soma
-  S4  http://192.168.1.82:8124/converter11.mp3
-  S5  http://192.168.1.82:8124/bbc.mp3
-  S6  http://192.168.1.82:8124/bbc-converter.mp3
-  S7  http://192.168.1.82:8124/tone.mp3
-  S8  http://192.168.1.82:8124/soma-delay.mp3
+  Primary cases - test these first, in this order:
+    S1  http://192.168.1.82:8124/soma.mp3
+    S2  http://192.168.1.82:8124/converter.mp3
+    S3  http://192.168.1.82:8124/soma
+    S4  http://192.168.1.82:8124/converter11.mp3
+    S5  http://192.168.1.82:8124/bbc.mp3
+    S6  http://192.168.1.82:8124/bbc-converter.mp3
+
+  Optional follow-ups:
+    S7  http://192.168.1.82:8124/tone.mp3
+    S8  http://192.168.1.82:8124/soma-delay.mp3
+    S9  http://192.168.1.82:8124/soma-body-delay.mp3
 ```
 
-| Case | Path | Audio | Headers | Question it answers |
-|---|---|---|---|---|
-| S1 | `/soma.mp3` | SomaFM, unchanged | upstream's own | does a local relay of the known-good station play at all? |
-| S2 | `/converter.mp3` | SomaFM, unchanged | ours (profile D) | do our headers alone break a working stream? |
-| S3 | `/soma` | SomaFM, unchanged | upstream's own | does the `.mp3` suffix in the URL matter? |
-| S4 | `/converter11.mp3` | SomaFM, unchanged | ours, `HTTP/1.1` status line | does the status-line version matter? |
-| S5 | `/bbc.mp3` | converter's, unchanged | SomaFM-style | does converter *audio* play behind known-good headers? |
-| S6 | `/bbc-converter.mp3` | converter's, unchanged | ours (profile D) | converter audio behind our headers |
-| S7 | `/tone.mp3` | locally generated MP3 | SomaFM-style | does an independent clean MP3 play? |
-| S8 | `/soma-delay.mp3` | SomaFM, unchanged | upstream's own | does 250 ms of extra startup latency matter? |
+| Case | Path | Audio | Headers | Delivery | Question it answers |
+|---|---|---|---|---|---|
+| S1 | `/soma.mp3` | SomaFM, unchanged | upstream's own | headers + 16 KiB burst in one write, then paced | does a local relay of the known-good station play at all? |
+| S2 | `/converter.mp3` | SomaFM, unchanged | ours (profile D) | same | do our headers alone break a working stream? |
+| S3 | `/soma` | SomaFM, unchanged | upstream's own | same | does the `.mp3` suffix in the URL matter? |
+| S4 | `/converter11.mp3` | SomaFM, unchanged | ours, `HTTP/1.1` status line | same | does the status-line version matter? |
+| S5 | `/bbc.mp3` | converter's, unchanged | upstream-style | same | does converter *audio* play behind known-good headers? |
+| S6 | `/bbc-converter.mp3` | converter's, unchanged | ours (profile D) | same | converter audio behind our headers |
+| S7 | `/tone.mp3` | locally generated MP3 | upstream-style | same, finite | does an independent clean MP3 play? |
+| S8 | `/soma-delay.mp3` | SomaFM, unchanged | upstream's own | the whole response 250 ms later | does time-to-first-response matter? |
+| S9 | `/soma-body-delay.mp3` | SomaFM, unchanged | upstream's own | headers now, audio 250 ms later | does the header-to-first-audio gap matter? |
 
-S5 and S6 use `--converter-url`, which defaults to the URL from the issue. If
-that URL answers anything other than a 200 carrying MP3 frames, the two cases
-are not advertised - they are still served, so a stale URL answers `503 source
-not ready` rather than `404`, but the startup list and `/status` mark the
-source `NO`. The session records the reason as *infrastructure*, never as a
-radio failure: a relay that offers `200` with no audio behind it, or invites a
-test it cannot serve, would produce exactly the bug this project is trying to
-find.
+S8 and S9 are different questions and neither proves that a longer converter
+pre-roll is the fix: if S8 fails while S1 works, reducing response latency may
+be what matters.
+
+S1/S3/S5/S7/S8/S9 are **upstream-style**, not byte-for-byte identical to
+SomaFM. `http.client` discards the original colon whitespace, and the probe
+rewrites hop-by-hop and framing fields, `Date` and `Connection`, and drops
+anything credential-bearing. The exact block sent is recorded in the bundle,
+and the probe's own `Server`/version fallback (the frozen dev3 marker when
+`pyproject.toml` is absent, as in a bare single-file download) is recorded as
+`version_source` rather than presented as the live upstream's identity.
+
+Every controlled case is **paced**: the initial burst is deliberately immediate,
+and everything after it is delivered at the source's measured CBR rate
+(16,000 audio bytes/s for 128 kbit/s), so a large prebuffer cannot arrive as an
+uncontrolled second burst. The bundle records the policy, the rate, where the
+rate came from, the actual burst size and any cursor overruns, so a differing
+source can be spotted rather than assumed away.
+
+S5 and S6 use `--converter-url`, which defaults to the URL from the issue. A
+case needs **both** usable audio and, for an upstream-style profile, a captured
+header reference. If either is missing the case is not advertised - it is still
+served, so a stale URL answers `503` with the reason rather than `404`, and the
+startup list, `/status` and the summary all say why. A header reference
+captured earlier can outlive its own source, but the log then marks it frozen.
+The session records all of this as *infrastructure*, never as a radio failure: a
+relay that offers `200` with no audio behind it, or invites a test it cannot
+serve, would produce exactly the bug this project is trying to find.
 
 ### Reading the result
 
-| Played | Rejected | Conclusion |
-|---|---|---|
-| S1 | S2 | the header block is the difference; compare S2 with S4 |
-| S1 | S3 | the firmware cares about the path extension - a URL-shape workaround, not a wire fix |
-| S1 | S4 | the HTTP/1.1 status line is the difference |
-| S1, S3, S4 | S2 | our headers, not the status line and not the URL |
-| S1 | S5 | the audio itself is rejected even behind working headers - headers cannot fix it |
-| S1 | S7 | suspect the probe or the radio, not the converter: S7 shares no bytes with us |
-| S1 | S8 | startup latency matters; the converter would need a longer pre-roll |
-| none of S1/S3/S7 | - | the probe is not reaching the radio: wrong IP, port blocked, or the radio is not sending a request at all |
-| S5 | S6 | our headers break audio that otherwise plays |
-| S1 | the converter URL | reproduce S5/S6 and attach the bundle |
+These cases are controlled approximations, not every property of the public
+stream or the converter. Different paths, live audio samples, header fields,
+TCP stacks and delivery policies remain confounds, and a result is strongest
+where both cases share the same validated source, framing and delivery. Nothing
+below proves a firmware defect, and no server-side observation proves that the
+radio decoded or played anything - only the filled-in `results.txt` says that.
+
+| Observation | Supported interpretation |
+|---|---|
+| Direct SomaFM works, S1 works | At least one local relay with a simple URL and upstream-style headers works. Local HTTP on the probe's IP and port is possible. |
+| Direct SomaFM works, S1 fails | Could be local IP/port, URL or directory handling, header differences, source delivery, or a probe fault. Examine whether the request arrived, whether the source was valid, the exact response and the TCP evidence before assigning blame. |
+| S1 works, S2 fails | Converter-style headers are implicated, but the different path and live-stream variation remain possible confounds. Compare S2 with S4. |
+| S2 fails, S4 works (or the reverse) | The response status-line version is implicated *within the converter-style profile*. Verify the exact headers and delivery, and consider the path difference. S1 vs S4 does **not** isolate the HTTP version. |
+| S1 works, S3 fails | Suffix- or path-dependent handling is plausible. Confirm both exact requests arrived and that the result repeats. |
+| S1 works, S5 fails | Converter audio or its startup characteristics are implicated even behind upstream-style headers. Confirm the actual formats, source readiness and pacing. This is not proof of a decoder bug. |
+| S5 works, S6 fails | Converter-style headers are implicated with converter audio. Compare S1 and S2. |
+| S1, S2, S5, S6 work; the original converter URL fails | Look at the original URL and query, the HTTP stack, port, startup and buffering, and settings. Do not declare that audio or every possible header difference has been ruled out. |
+| S1 works, S7 fails | Inspect tone generation, format, finite-source handling and delivery before blaming the radio or the converter. |
+| S1 works, S8 fails | Sensitivity to time-to-first-HTTP-response is plausible. |
+| S1 works, S9 fails | Sensitivity to the header-to-first-audio delay is plausible. |
+| No case plays, but valid GETs arrive | Not a reachability failure. Inspect the response and disconnect evidence; a genuine local Icecast becomes a useful next control. |
+| No GETs arrive | Investigate the Airable configuration, the LAN address, routing, firewall or port before making any stream claims. Distinguish HEAD/status traffic from GET. |
+| Any case returns 503, has invalid audio, or loses its source | Infrastructure failure: mark it skipped or invalid, never as failed radio playback. |
 
 Every attempt is written to a JSONL file next to a console log: request line
 and headers (redacted), peer address, the exact response header block, time to
@@ -370,6 +411,40 @@ the packet captures above were needed to establish the radio's behaviour.
 profile: it generates HLS and reads the output directly, without a listener
 socket. The wire profile is covered by `tests/test_icecast_wire.py`, which runs
 the real server and reads raw TCP.
+
+## Running the probe with a reporter
+
+One session, one script invocation, one archive. No reinstall, no service
+restart, no configuration edit, and no Icecast install:
+
+```bash
+cd ~/HLS-Radio-Converter-icecast-test
+git switch fix/icecast-compatibility && git pull --ff-only
+python3 scripts/relay-probe.py --port 8124
+```
+
+1. Let the converter run normally; S5/S6 attach to it as an extra listener and
+   change nothing. Confirm direct SomaFM still plays on the radio, and start the
+   optional packet capture if you want TCP evidence.
+2. Test the advertised primary cases in order (S1, S2, S3, S4, S5, S6). About
+   15 seconds each is enough for an immediate failure; let a working stream
+   establish sound. Mark each one in `results.txt` as you go - the file is
+   written before the URLs are printed, so it can be edited in place.
+3. Only then try the optional cases (S7, S8, S9), and only if a primary case
+   plays or the primary result is ambiguous.
+4. Stop the capture first, then press Ctrl+C. The archive written at shutdown
+   contains the edited `results.txt`, so send that one file.
+
+A case that is not advertised must not be tested: the probe answers `503` with
+the reason, and that is an infrastructure failure, not a radio result. If no
+case can be served at all, the archive is still written with the source errors
+- that is the thing to send.
+
+The questionnaire asks for `plays (audible)`, `fails`, `skipped` or
+`invalid/infrastructure`, a duration only when sound was actually heard, the
+direct-SomaFM and original-converter outcomes, and the radio model if it is
+easy to find. Nothing in the bundle can establish that a radio decoded or
+played audio; only those answers can.
 
 ## Trying the tester build
 

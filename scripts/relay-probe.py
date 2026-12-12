@@ -12,40 +12,64 @@ It is a **development diagnostic**, not a feature: it proxies somebody else's
 stream, it is unauthenticated, and it must not be installed as part of the
 service.
 
+What the comparison can and cannot say
+--------------------------------------
+The cases are controlled approximations, not every property of the public
+stream or of the converter. Different paths, live audio samples, header fields,
+TCP stacks and delivery policies remain confounds; a single-variable result is
+strongest where both cases share the same validated source, framing and
+delivery. Nothing here proves a firmware defect, and no server-side observation
+proves that a radio decoded or played anything - only a filled-in
+``results.txt`` says that.
+
 What makes a result trustworthy
 -------------------------------
 * The upstream is fetched, validated and buffered **before** any listener is
   told the endpoint exists. A ``200`` with no audio behind it is the exact
   failure this project keeps trying to avoid, so a cold or broken source
   answers ``503`` and the trial is recorded as infrastructure, not as a radio
-  incompatibility.
+  incompatibility. The same applies to a source that stops later: a case needs
+  usable audio *and*, for an upstream-style profile, a captured header
+  reference. A captured reference may outlive its own source, but that is
+  logged as frozen.
 * One upstream connection feeds every case, through a bounded ring buffer with
   a per-listener cursor. A slow radio falls behind and is skipped forward; it
   can never stall the producer or another listener.
 * The response header block and the first burst of audio leave in a single
   application write, so a millisecond-scale rejection cannot be blamed on
-  header-then-body latency. (That is one write, not one TCP segment.)
-* Every attempt is recorded as JSONL; Ctrl+C writes a summary and an archive,
-  so one session produces one bundle.
+  header-then-body latency. (That is one write, not one TCP segment.) S8 moves
+  that whole write later; S9 keeps the headers immediate and delays only the
+  audio, so the two are different questions.
+* After the burst, audio is paced at the source's measured rate. A 256 KiB
+  backlog must not follow the burst at LAN speed as an uncontrolled second
+  burst, or the comparison would measure delivery policy instead of the radio.
+* A socket error is terminal. A dead listener is never fed a live source, and
+  every accepted request ends in exactly one terminal record that says how many
+  bytes the *local socket* accepted - not how many the radio received, decoded
+  or played.
 
 Cases
 -----
 The paths are fixed and printed at startup, and listed at ``/status``:
 
-======  ======================  =============================================
-Case    Path                    Question
-======  ======================  =============================================
-S1      ``/soma.mp3``           does a plain local relay of the known-good
-                                station play at all?
-S2      ``/converter.mp3``      do converter-style headers alone break it?
-S3      ``/soma``               does the ``.mp3`` suffix matter?
-S4      ``/converter11.mp3``    does the status-line HTTP version matter?
-S5      ``/bbc.mp3``            does converter *audio* work behind
-                                known-good-style headers?
-S6      ``/bbc-converter.mp3``  converter audio behind converter headers?
-S7      ``/tone.mp3``           does an independent clean MP3 play?
-S8      ``/soma-delay.mp3``     does 250 ms of extra startup latency matter?
-======  ======================  =============================================
+======  ==========================  =========================================
+Case    Path                        Question
+======  ==========================  =========================================
+S1      ``/soma.mp3``               does a plain local relay of the
+                                    known-good station play at all?
+S2      ``/converter.mp3``          do converter-style headers alone break it?
+S3      ``/soma``                   does the ``.mp3`` suffix matter?
+S4      ``/converter11.mp3``        does the status-line HTTP version matter?
+S5      ``/bbc.mp3``                does converter *audio* work behind
+                                    known-good-style headers?
+S6      ``/bbc-converter.mp3``      converter audio behind converter headers?
+S7      ``/tone.mp3``               does an independent clean MP3 play?
+                                    (optional)
+S8      ``/soma-delay.mp3``         does 250 ms before the response matter?
+                                    (optional)
+S9      ``/soma-body-delay.mp3``    does 250 ms between headers and first
+                                    audio matter? (optional)
+======  ==========================  =========================================
 
 ``docs/icecast-wire.md`` explains how to read each outcome, including the
 cases where a failure is the *probe's* fault rather than the radio's.
@@ -612,11 +636,19 @@ def http_date() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
 
 
+#: The converter build whose header block the converter-style profile mirrors.
+#: Used when ``pyproject.toml`` is absent (a bare single-file download), so the
+#: diagnostic profile still claims the version it was frozen from rather than an
+#: invented one. It is recorded in the bundle as ``version_source``.
+DEV3_VERSION = "2.4.5.dev3+pr.icecast"
+
+
 def probe_version() -> str:
     """The project version, read without importing the package.
 
     The probe runs from a checkout, often without the package installed, so the
-    version comes from ``pyproject.toml`` and falls back to a marker.
+    version comes from ``pyproject.toml``. A bare download has no manifest and
+    falls back to the frozen dev3 marker, which is what this profile mirrors.
     """
     try:
         text = (pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
@@ -625,7 +657,48 @@ def probe_version() -> str:
                 return line.split("=", 1)[1].strip().strip('"')
     except OSError:
         pass
-    return "relay-probe"
+    return DEV3_VERSION
+
+
+def probe_version_source() -> str:
+    """Where :func:`probe_version` got its number, for the bundle."""
+    manifest = pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml"
+    try:
+        for line in manifest.read_text().splitlines():
+            if line.startswith("version = "):
+                return "pyproject"
+    except OSError:
+        return "frozen-dev3"
+    return "frozen-dev3"
+
+
+def probe_revision() -> str:
+    """Short git revision of the checkout, or ``unknown`` for a bare download.
+
+    Read from the git directory rather than by running git: the probe must work
+    on a machine with no git installed, which is exactly the reporter's Pi.
+    """
+    root = pathlib.Path(__file__).resolve().parent.parent
+    git = root / ".git"
+    try:
+        if git.is_file():
+            pointer = git.read_text().strip()
+            if not pointer.startswith("gitdir:"):
+                return "unknown"
+            git = (root / pointer.split(":", 1)[1].strip()).resolve()
+        head = (git / "HEAD").read_text().strip()
+        if not head.startswith("ref:"):
+            return head[:7]
+        ref = head.split(":", 1)[1].strip()
+        loose = git / ref
+        if loose.is_file():
+            return loose.read_text().strip()[:7]
+        for line in (git / "packed-refs").read_text().splitlines():
+            if line.endswith(" " + ref):
+                return line.split()[0][:7]
+    except OSError:
+        return "unknown"
+    return "unknown"
 
 
 def build_converter_headers(
@@ -744,6 +817,8 @@ class Case:
         header_source: Optional[str] = None,
         version: Optional[str] = None,
         delay: float = 0.0,
+        body_delay: float = 0.0,
+        optional: bool = False,
         note: str = "",
     ) -> None:
         self.case_id = case_id
@@ -755,7 +830,12 @@ class Case:
         self.header_source = header_source or source_name
         self.profile = profile
         self.version = version
+        #: Seconds to wait before the combined header+burst write (S8).
         self.delay = delay
+        #: Seconds to wait *after* the headers, before the burst (S9).
+        self.body_delay = body_delay
+        #: Secondary tests: useful, but not needed when the primary split is clear.
+        self.optional = optional
         self.note = note
 
     def as_dict(self) -> Dict[str, Any]:
@@ -767,8 +847,89 @@ class Case:
             "profile": self.profile,
             "version": self.version,
             "delay": self.delay,
+            "body_delay": self.body_delay,
+            "optional": self.optional,
             "note": self.note,
         }
+
+
+class CaseStatus:
+    """Whether one case can be served, and why not when it cannot.
+
+    Audio and header reference are separate because they can come from
+    different sources: S5 is converter audio behind SomaFM's header block, so
+    a working converter is not enough if the header reference never arrived.
+    """
+
+    def __init__(
+        self,
+        *,
+        audio_ready: bool,
+        header_ready: bool,
+        audio_reason: str = "",
+        header_reason: str = "",
+        frozen_header: bool = False,
+    ) -> None:
+        self.audio_ready = audio_ready
+        self.header_ready = header_ready
+        self.audio_reason = audio_reason
+        self.header_reason = header_reason
+        #: True when the header reference was captured earlier and its live
+        #: source has since failed. Usable, but it must be stated in the log.
+        self.frozen_header = frozen_header
+
+    @property
+    def available(self) -> bool:
+        return self.audio_ready and self.header_ready
+
+    @property
+    def reason(self) -> str:
+        parts = []
+        if not self.audio_ready:
+            parts.append("audio: " + (self.audio_reason or "not ready"))
+        if not self.header_ready:
+            parts.append("headers: " + (self.header_reason or "no upstream reference"))
+        return "; ".join(parts)
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "available": self.available,
+            "audio_ready": self.audio_ready,
+            "header_ready": self.header_ready,
+            "audio_reason": self.audio_reason,
+            "header_reason": self.header_reason,
+            "frozen_header": self.frozen_header,
+            "reason": self.reason,
+        }
+
+
+def case_status(case: Case, sources: Dict[str, Source]) -> CaseStatus:
+    """One readiness rule, used by the banner, /status, HEAD and GET alike."""
+    audio = sources.get(case.source_name)
+    audio_ready = audio is not None and audio.usable
+    audio_reason = (
+        "" if audio_ready else str((audio.error if audio is not None else None) or "not configured")
+    )
+    if case.profile != "upstream":
+        # Converter-style cases need only their own audio.
+        return CaseStatus(audio_ready=audio_ready, header_ready=True, audio_reason=audio_reason)
+
+    header = sources.get(case.header_source)
+    captured = bool(header is not None and header.meta.get("headers"))
+    header_ready = captured
+    frozen = captured and not (header is not None and header.usable)
+    header_reason = ""
+    if not captured:
+        header_reason = str(
+            (header.error if header is not None else None) or "no upstream reference"
+        )
+    return CaseStatus(
+        audio_ready=audio_ready,
+        header_ready=header_ready,
+        audio_reason=audio_reason,
+        header_reason=header_reason,
+        frozen_header=frozen,
+    )
 
 
 def build_cases() -> List[Case]:
@@ -803,6 +964,7 @@ def build_cases() -> List[Case]:
             "tone",
             "upstream",
             header_source="soma",
+            optional=True,
             note="locally generated clean MP3",
         ),
         Case(
@@ -811,7 +973,17 @@ def build_cases() -> List[Case]:
             "soma",
             "upstream",
             delay=0.25,
-            note="S1 plus 250 ms before audio",
+            optional=True,
+            note="S1 plus 250 ms before the response",
+        ),
+        Case(
+            "S9",
+            "/soma-body-delay.mp3",
+            "soma",
+            "upstream",
+            body_delay=0.25,
+            optional=True,
+            note="S1, but 250 ms between headers and first audio",
         ),
     ]
 
@@ -830,7 +1002,17 @@ class Session:
         self._echo = echo
         self._console = self.console_path.open("a", encoding="utf-8")
         self.started = time.monotonic()
+        #: Terminal stream attempts per case. One connection produces several
+        #: records (start, then exactly one terminal), so counting every record
+        #: would double-count a normal attempt.
         self.counts: Dict[str, int] = collections.Counter()
+        #: Preflights, infrastructure failures and status requests, kept apart so
+        #: a HEAD or a 503 can never be read as a failed playback attempt.
+        self.other_counts: Dict[str, Dict[str, int]] = {
+            "preflight": collections.Counter(),
+            "infrastructure": collections.Counter(),
+            "status": collections.Counter(),
+        }
 
     def log(self, message: str) -> None:
         line = f"{datetime.datetime.now(datetime.timezone.utc).strftime('%H:%M:%S')} {message}"
@@ -840,15 +1022,35 @@ class Session:
             if self._echo:
                 print(line, flush=True)
 
-    def record(self, payload: Dict[str, Any]) -> None:
+    def record(
+        self,
+        payload: Dict[str, Any],
+        *,
+        count: Optional[str] = None,
+        key: Optional[str] = None,
+    ) -> None:
+        """Append one JSONL record.
+
+        ``count`` is set only by the single terminal path of a request, so the
+        summary counts attempts rather than log lines.
+        """
         payload = dict(payload)
         payload.setdefault("utc", datetime.datetime.now(datetime.timezone.utc).isoformat())
         payload["t"] = round(time.monotonic() - self.started, 3)
         with self._lock:
             with self.jsonl.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(payload, sort_keys=True) + "\n")
-            case = str(payload.get("case") or payload.get("event") or "?")
-            self.counts[case] += 1
+            name = str(key or payload.get("case") or payload.get("event") or "?")
+            if count == "attempt":
+                self.counts[name] += 1
+            elif count in self.other_counts:
+                self.other_counts[count][name] += 1
+
+    def counted(self) -> Dict[str, Any]:
+        return {
+            "attempts": dict(sorted(self.counts.items())),
+            **{kind: dict(sorted(counter.items())) for kind, counter in self.other_counts.items()},
+        }
 
     def archive(self, extra: List[pathlib.Path]) -> pathlib.Path:
         target = self.directory / "relay-probe-results.tar.gz"
@@ -893,20 +1095,72 @@ class ProbeServer:
         self._stopping = threading.Event()
         self._active = 0
         self._lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
+        #: Live handlers, so shutdown can close their sockets and wait for their
+        #: terminal records instead of archiving a moving target.
+        self._handlers: Dict[int, Tuple[socket.socket, str]] = {}
+        self._handlers_done = threading.Event()
+        self._handlers_done.set()
+
+    # -- lifecycle ---------------------------------------------------------
+    def stop(self) -> None:
+        """Stop accepting and make live handlers finish their final record.
+
+        Sockets are shut down rather than closed so a handler blocked in
+        ``send`` or ``recv`` returns, writes its terminal record, and closes.
+        """
+        self._stopping.set()
+        with self._lock:
+            live = list(self._handlers.values())
+        for conn, _ in live:
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+
+    def wait_idle(self, timeout: float = 5.0) -> List[str]:
+        """Wait for handlers to finish; return the identifiers that did not."""
+        self._handlers_done.wait(timeout)
+        with self._lock:
+            return [connection_id for _, connection_id in self._handlers.values()]
 
     # -- request handling --------------------------------------------------
     def handle(self, conn: socket.socket, addr: Tuple[str, int]) -> None:
+        connection_id = f"{addr[0]}:{addr[1]}"
+        slot = self._slots.acquire(blocking=False)
+        if not slot:
+            # Bounded concurrency: a reconnecting radio must not exhaust the
+            # process or make the timing of another case meaningless.
+            with contextlib.suppress(OSError):
+                conn.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
+                    b"Retry-After: 5\r\nConnection: close\r\n\r\n"
+                )
+            self.session.log(f"[{connection_id}] refused: {self.MAX_CONNECTIONS} connections busy")
+            self.session.record(
+                {"event": "busy", "connection": connection_id, "peer": addr[0]},
+                count="infrastructure",
+                key="busy",
+            )
+            with contextlib.suppress(OSError):
+                conn.close()
+            return
         with self._lock:
             self._active += 1
             active = self._active
-        connection_id = f"{addr[0]}:{addr[1]}"
+            self._handlers[id(conn)] = (conn, connection_id)
+            self._handlers_done.clear()
         started = time.monotonic()
-        record: Dict[str, Any] = {"connection": connection_id, "peer": addr[0], "active": active}
+        request_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        record: Dict[str, Any] = {
+            "connection": connection_id,
+            "peer": addr[0],
+            "active": active,
+            "request_utc": request_utc,
+        }
         try:
             request = self._read_request(conn)
             if request is None:
                 record.update(event="bad-request")
-                self.session.record(record)
+                self.session.record(record, count="infrastructure", key="bad-request")
                 return
             method, target, version, headers = request
             path = urllib.parse.urlsplit(target).path
@@ -924,7 +1178,7 @@ class ProbeServer:
             if path in ("/", "/status"):
                 conn.sendall(self._status_page(version))
                 record.update(event="status-page")
-                self.session.record(record)
+                self.session.record(record, count="status", key="status")
                 return
             case = self.cases.get(path)
             if case is None:
@@ -934,15 +1188,30 @@ class ProbeServer:
                     b"Connection: close\r\n\r\nnot found\n"
                 )
                 self.session.log(f"[{connection_id}] {path} -> 404")
-                self.session.record(record)
+                self.session.record(record, count="infrastructure", key="not-found")
+                return
+            if self.allow_radio and addr[0] != self.allow_radio:
+                conn.sendall(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                record.update(event="refused", case=case.case_id, reason="not the allowed radio")
+                self.session.log(f"[{connection_id}] refused {addr[0]} (allowlist)")
+                self.session.record(record, count="infrastructure", key="refused")
                 return
             if method == "HEAD":
                 # A HEAD is a preflight, not a playback attempt: no audio, and
                 # it is recorded separately so it cannot look like a failure.
+                status = case_status(case, self.sources)
+                if not status.available:
+                    conn.sendall(self._unavailable_response(status))
+                    record.update(event="head-unavailable", case=case.case_id, reason=status.reason)
+                    self.session.log(f"[{connection_id}] HEAD {case.path} -> 503 (preflight)")
+                    self.session.record(record, count="preflight", key=case.case_id)
+                    return
                 conn.sendall(self._head_response(case, version))
                 record.update(event="head", case=case.case_id)
                 self.session.log(f"[{connection_id}] HEAD {case.path} (preflight, no audio)")
-                self.session.record(record)
+                self.session.record(record, count="preflight", key=case.case_id)
                 return
             if method != "GET":
                 conn.sendall(
@@ -951,27 +1220,24 @@ class ProbeServer:
                 )
                 record.update(event="method-not-allowed", case=case.case_id)
                 self.session.log(f"[{connection_id}] {method} {path} -> 405")
-                self.session.record(record)
-                return
-            if self.allow_radio and addr[0] != self.allow_radio:
-                conn.sendall(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                record.update(event="refused", case=case.case_id, reason="not the allowed radio")
-                self.session.log(f"[{connection_id}] refused {addr[0]} (allowlist)")
-                self.session.record(record)
+                self.session.record(record, count="infrastructure", key="method-not-allowed")
                 return
             self._serve_case(conn, case, version, record, started)
         except Exception as exc:  # noqa: BLE001 - a probe must never crash
-            record.update(event="error", error=f"{type(exc).__name__}: {exc}")
+            record.update(event="error", error=f"{type(exc).__name__}: {_clean(str(exc), 120)}")
             self.session.log(f"[{connection_id}] error: {type(exc).__name__}: {exc}")
             with contextlib.suppress(Exception):
-                self.session.record(record)
+                self.session.record(record, count="infrastructure", key="error")
         finally:
             with self._lock:
                 self._active -= 1
+                self._handlers.pop(id(conn), None)
+                if not self._handlers:
+                    self._handlers_done.set()
             with contextlib.suppress(OSError):
                 conn.close()
+            if slot:
+                self._slots.release()
 
     def _read_request(self, conn: socket.socket) -> Optional[Tuple[str, str, str, Dict[str, str]]]:
         conn.settimeout(10.0)
@@ -1002,6 +1268,15 @@ class ProbeServer:
         block = self._headers_for(case, request_version)
         return block.replace(b"\r\n\r\n", b"\r\nContent-Length: 0\r\n\r\n", 1)
 
+    def _unavailable_response(self, status: CaseStatus) -> bytes:
+        body = f"case unavailable: {status.reason}\n".encode("latin-1", "replace")
+        return (
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode()
+            + b"Retry-After: 10\r\nConnection: close\r\n\r\n"
+            + body
+        )
+
     def _headers_for(self, case: Case, request_version: str) -> bytes:
         header_source = self.sources[case.header_source]
         content_type = self._content_type(self.sources[case.source_name])
@@ -1022,6 +1297,33 @@ class ProbeServer:
             return upstream
         return "audio/mpeg"
 
+    def _delivery_rate(self, source: Source) -> Tuple[int, str]:
+        """Audio bytes per second to pace at, and where that number came from."""
+        measured = source.format.get("bitrate_kbps")
+        if isinstance(measured, int) and measured > 0:
+            return measured * 1000 // 8, "measured-frame-header"
+        return self.bitrate_kbps * 1000 // 8, "configured"
+
+    def _take_burst(self, cursor: Cursor, wanted: int) -> Tuple[bytes, bool]:
+        """Collect the baseline burst; false when the source could not supply it."""
+        burst = b""
+        deadline = time.monotonic() + 5.0
+        while len(burst) < wanted and time.monotonic() < deadline:
+            chunk = cursor.read(wanted - len(burst), timeout=2.0)
+            if chunk is None:
+                break
+            burst += chunk
+        return burst, len(burst) >= wanted
+
+    def _sleep(self, seconds: float) -> None:
+        """Shutdown-aware sleep for the deliberate delay cases."""
+        deadline = time.monotonic() + seconds
+        while not self._stopping.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._stopping.wait(min(remaining, 0.05))
+
     def _serve_case(
         self,
         conn: socket.socket,
@@ -1030,113 +1332,274 @@ class ProbeServer:
         record: Dict[str, Any],
         started: float,
     ) -> None:
+        """Serve one live case, ending in exactly one terminal record.
+
+        Bytes are counted as *accepted by the local socket*, never as received,
+        decoded or played by the radio: one application write can span several
+        TCP segments, and only a capture can show ACKs and reset direction.
+        """
+        status = case_status(case, self.sources)
         source = self.sources[case.source_name]
-        ready = source.ready.is_set() and source.error is None
         record.update(
             case=case.case_id,
             profile=case.profile,
             source=case.source_name,
-            source_ready=ready,
+            header_source=case.header_source,
+            audio_ready=status.audio_ready,
+            header_ready=status.header_ready,
             request_version=request_version,
             format=source.format,
+            delivery_policy="cbr-paced",
         )
-        if not ready:
-            body = b"source not ready\n"
+        if not status.available:
+            conn.sendall(self._unavailable_response(status))
+            record.update(event="unavailable", infrastructure=True, reason=status.reason)
+            self.session.log(f"[{case.case_id}] {case.path} -> 503 ({status.reason})")
+            self.session.record(record, count="infrastructure", key=case.case_id)
+            return
+        if status.frozen_header:
+            # The audio source is fine but the header reference's live source
+            # has failed since it was captured. Say so: the trial is still
+            # valid, but it is not a live SomaFM header sample.
+            record["frozen_header_reference"] = True
+            self.session.log(
+                f"[{case.case_id}] header reference frozen: "
+                f"{case.header_source} no longer live, headers captured earlier"
+            )
+
+        headers = self._headers_for(case, request_version)
+        cursor = source.attach()
+        burst, complete = self._take_burst(cursor, self.burst)
+        if not complete:
+            # Never commit a 200 with no (or a token) body: that is exactly the
+            # shape that made this project's earlier failures unreadable.
+            reason = (
+                "source ended before a full burst"
+                if source.ended
+                else "source produced less than one burst"
+            )
+            body = b"insufficient source audio for a baseline trial\n"
             conn.sendall(
                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n"
                 + f"Content-Length: {len(body)}\r\n".encode()
                 + b"Retry-After: 10\r\nConnection: close\r\n\r\n"
                 + body
             )
-            record.update(event="not-ready", error=source.error)
-            self.session.log(f"[{case.case_id}] {case.path} -> 503 ({source.error or 'warming'})")
-            self.session.record(record)
+            record.update(
+                event="insufficient-audio",
+                infrastructure=True,
+                reason=reason,
+                burst_bytes=len(burst),
+                burst_wanted=self.burst,
+            )
+            self.session.log(
+                f"[{case.case_id}] {case.path} -> 503 ({reason}: {len(burst)}/{self.burst} bytes)"
+            )
+            self.session.record(record, count="infrastructure", key=case.case_id)
             return
 
-        headers = self._headers_for(case, request_version)
-        cursor = source.attach()
+        rate_bps, rate_source = self._delivery_rate(source)
         record.update(
             header_bytes=len(headers),
             header_block=headers.decode("latin-1").replace("\r\n", " | "),
-            buffer_offset=cursor.offset,
-        )
-
-        # Baseline: headers and the first burst leave in one application write,
-        # so a millisecond-scale rejection cannot be blamed on our latency.
-        burst = b""
-        deadline = time.monotonic() + 5.0
-        while len(burst) < self.burst and time.monotonic() < deadline:
-            chunk = cursor.read(self.burst - len(burst), timeout=2.0)
-            if chunk is None:
-                break
-            burst += chunk
-        if case.delay:
-            time.sleep(case.delay)
-            record["delay_s"] = case.delay
-        if not burst:
-            conn.sendall(headers)
-            record.update(event="no-audio", error="source produced no audio for this listener")
-            self.session.log(f"[{case.case_id}] {case.path} -> headers only (no audio)")
-            self.session.record(record)
-            return
-
-        first_write_at = time.monotonic()
-        sent = _send_all(conn, headers + burst)
-        record.update(
-            event="stream",
             burst_bytes=len(burst),
-            time_to_first_write_ms=round((first_write_at - started) * 1000, 2),
+            burst_wanted=self.burst,
+            buffer_offset=cursor.offset,
+            rate_bps=rate_bps,
+            rate_source=rate_source,
+            delay_s=case.delay or None,
+            body_delay_s=case.body_delay or None,
         )
-        self.session.log(
-            f"[{case.case_id}] {case.path} ua={record.get('user_agent') or '-'} "
-            f"hdr+{len(burst)}B in {record['time_to_first_write_ms']:.1f}ms"
+
+        # The start is recorded *before* the first write, so a reset during that
+        # write still leaves the case ID, request and exact headers behind.
+        record.update(
+            event="stream-start",
+            time_to_headers_ms=round((time.monotonic() - started) * 1000, 2),
         )
-        # Recorded as it starts, not only when it ends: a radio that resets
-        # mid-stream must still leave a trace of what it was sent.
         self.session.record(dict(record))
 
-        # Then source pace: send what has arrived, wait when caught up.
+        terminal: Dict[str, Any] = {}
+        reason = "internal-error"
+        headers_sent = 0
+        audio_sent = 0
+        try:
+            if case.delay:
+                # S8: delay the whole response, headers included.
+                self._sleep(case.delay)
+            if case.body_delay:
+                # S9: headers now, no body byte before the delay expires.
+                write_at = time.monotonic()
+                headers_sent = _send_all(conn, headers)
+                record["first_header_write_ms"] = round((write_at - started) * 1000, 2)
+                self._sleep(case.body_delay)
+                write_at = time.monotonic()
+                audio_sent = _send_all(conn, burst)
+                record["first_audio_write_ms"] = round((write_at - started) * 1000, 2)
+            else:
+                write_at = time.monotonic()
+                accepted = _send_all(conn, headers + burst)
+                headers_sent = min(accepted, len(headers))
+                audio_sent = max(accepted - len(headers), 0)
+                # One application write: the header and audio attempt times are
+                # the same instant by construction, and recorded as such.
+                record["first_header_write_ms"] = round((write_at - started) * 1000, 2)
+                record["first_audio_write_ms"] = record["first_header_write_ms"]
+            record.update(
+                headers_accepted=headers_sent,
+                audio_accepted=audio_sent,
+                write_complete_ms=round((time.monotonic() - started) * 1000, 2),
+            )
+            self.session.log(
+                f"[{case.case_id}] {case.path} ua={record.get('user_agent') or '-'} "
+                f"hdr={headers_sent}B audio={audio_sent}B "
+                f"in {record['first_audio_write_ms']:.1f}ms"
+            )
+            reason = self._stream_body(
+                conn, case, cursor, burst=burst, rate_bps=rate_bps, record=record
+            )
+        except SocketFailure as exc:
+            # A local shutdown closes the socket under the handler, so the write
+            # fails with a socket error that is ours, not the radio's.
+            reason = "server-stopping" if self._stopping.is_set() else exc.reason
+            # The bytes accepted by the failing write are still ours to account.
+            if exc.written:
+                accepted = min(exc.written, max(len(headers) - headers_sent, 0))
+                headers_sent += accepted
+                audio_sent += max(exc.written - accepted, 0)
+            terminal.update(exc.detail())
+            if reason != exc.reason:
+                terminal["socket_reason"] = exc.reason
+            terminal["failure_detected_ms"] = round((time.monotonic() - started) * 1000, 2)
+            self.session.log(
+                f"[{case.case_id}] socket failed: {exc.reason}"
+                + (f" ({type(exc.error).__name__})" if exc.error else "")
+                + f" after {headers_sent}B headers, {audio_sent}B audio"
+            )
+        except Exception as exc:  # noqa: BLE001 - recorded, never raised outward
+            reason = "internal-error"
+            terminal.update({"exception": type(exc).__name__, "message": _clean(str(exc), 120)})
+            self.session.log(f"[{case.case_id}] internal error: {type(exc).__name__}: {exc}")
+        finally:
+            failure = dict(terminal)
+            final = dict(record)
+            final.update(failure)
+            final.update(
+                event="stream-end",
+                terminal_reason=reason,
+                headers_accepted=headers_sent,
+                audio_accepted=audio_sent,
+                bytes_accepted=headers_sent + audio_sent,
+                duration_s=round(time.monotonic() - started, 3),
+                overruns=cursor.overruns,
+                starved_s=round(cursor.starved_seconds, 3),
+            )
+            self.session.record(final, count="attempt", key=case.case_id)
+            self.session.log(
+                f"[{case.case_id}] closed after {final['duration_s']}s, "
+                f"{final['bytes_accepted'] // 1024} KiB accepted: {reason}"
+            )
+
+    def _stream_body(
+        self,
+        conn: socket.socket,
+        case: Case,
+        cursor: Cursor,
+        *,
+        burst: bytes,
+        rate_bps: int,
+        record: Dict[str, Any],
+    ) -> str:
+        """Paced delivery after the burst. Returns the terminal reason."""
+        # The burst already delivered this much audio; the clock starts there so
+        # a 256 KiB backlog cannot follow it at LAN speed as a second burst.
+        audio_clock = time.monotonic()
+        delivered = len(burst)
+        resync = False
+        skipped = 0
+        discontinuities = 0
         last_log = time.monotonic()
         while not self._stopping.is_set():
             chunk = cursor.read(16384, timeout=10.0)
             if chunk is None:
-                record["end"] = "source-ended"
-                break
+                return "source-ended"
             if not chunk:
+                if self._stopping.is_set():
+                    break
                 if time.monotonic() - last_log > 5.0:
                     last_log = time.monotonic()
                     self.session.log(f"[{case.case_id}] waiting for source data")
                 continue
-            sent += _send_all(conn, chunk)
+            if resync:
+                # A cursor overrun skips forward to whatever the ring still
+                # holds, which need not be a frame boundary. Realign rather than
+                # send a partial frame, and record that the audio is discontinuous.
+                boundary = frame_boundary(chunk)
+                if boundary is None:
+                    skipped += len(chunk)
+                    continue
+                skipped += boundary
+                chunk = chunk[boundary:]
+                resync = False
+                discontinuities += 1
+            target = audio_clock + (delivered + len(chunk)) / rate_bps
+            while not self._stopping.is_set():
+                remaining = target - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._stopping.wait(min(remaining, 0.25))
+            _send_all(conn, chunk)
+            delivered += len(chunk)
+            # Published as it changes: a socket failure unwinds through the
+            # caller's finalisation, which must not lose the discontinuity data.
+            record.update(
+                audio_delivered=delivered,
+                skipped_bytes=skipped,
+                discontinuities=discontinuities,
+            )
+            if cursor.overruns and not resync:
+                resync = True
             if time.monotonic() - last_log > 10.0:
                 last_log = time.monotonic()
-                self.session.log(f"[{case.case_id}] {sent // 1024} KiB sent")
+                self.session.log(f"[{case.case_id}] {delivered // 1024} KiB delivered")
         record.update(
-            bytes_sent=sent,
-            duration_s=round(time.monotonic() - started, 2),
-            overruns=cursor.overruns,
-            starved_s=cursor.starved_seconds,
-            event="closed",
+            audio_delivered=delivered,
+            skipped_bytes=skipped,
+            discontinuities=discontinuities,
         )
-        self.session.log(
-            f"[{case.case_id}] closed after {record['duration_s']}s, {sent // 1024} KiB"
-        )
-        self.session.record(record)
+        return "server-stopping" if self._stopping.is_set() else "source-ended"
 
     def _status_page(self, version: str) -> bytes:
         status_version = "1.1" if version.endswith("1.1") else "1.0"
         lines = [
             "relay-probe - local diagnostic relay. Not part of the converter.",
             "",
-            "case  path                   source  ready  headers      note",
+            "case  path                   source  audio  header  profile      note",
         ]
         for case in self.cases.values():
-            source = self.sources.get(case.source_name)
-            ready = "yes" if source is not None and source.usable else "NO"
-            lines.append(
-                f"{case.case_id:<5} {case.path:<22} {case.source_name:<7} {ready:<6} "
-                f"{case.profile:<12} {case.note}"
+            status = case_status(case, self.sources)
+            audio = "yes" if status.audio_ready else "NO"
+            header = (
+                "n/a" if case.profile != "upstream" else ("yes" if status.header_ready else "NO")
             )
+            lines.append(
+                f"{case.case_id:<5} {case.path:<22} {case.source_name:<7} {audio:<6} "
+                f"{header:<7} {case.profile:<12} {case.note}"
+            )
+        unavailable = [
+            (case, case_status(case, self.sources))
+            for case in self.cases.values()
+            if not case_status(case, self.sources).available
+        ]
+        if unavailable:
+            lines += ["", "unavailable in this session (503, not a radio result):"]
+            for case, status in unavailable:
+                lines.append(f"  {case.case_id}  {status.reason}")
+        lines += [
+            "",
+            "A connection, an elapsed time or a byte count is not proof that the",
+            "radio decoded or played audio. Only a filled-in results.txt says that.",
+        ]
         body = "\n".join(lines) + "\n"
         return (
             f"HTTP/{status_version} 200 OK\r\n"
@@ -1145,26 +1608,56 @@ class ProbeServer:
             "Connection: close\r\n\r\n" + body
         ).encode()
 
-    def stop(self) -> None:
-        self._stopping.set()
+
+class SocketFailure(Exception):
+    """A terminal socket error: the response body cannot be completed.
+
+    Carries how much the local socket accepted before the failure, because a
+    partial burst is the normal shape of a radio that resets, and the caller
+    must account for those bytes rather than assume the write succeeded.
+    """
+
+    def __init__(self, reason: str, written: int, error: Optional[BaseException] = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.written = written
+        self.error = error
+
+    def detail(self) -> Dict[str, Any]:
+        """Bounded, safe fields for the JSONL record."""
+        if self.error is None:
+            return {"reason": self.reason}
+        return {
+            "reason": self.reason,
+            "exception": type(self.error).__name__,
+            "errno": getattr(self.error, "errno", None),
+            "message": _clean(str(self.error), 120),
+        }
 
 
 def _send_all(conn: socket.socket, data: bytes) -> int:
-    """Send *data*, returning how many bytes the socket accepted.
+    """Send *data* or raise :class:`SocketFailure` with the accepted count.
 
     ``sendall`` cannot report partial progress when it raises, and a radio that
     resets mid-burst is the normal case here, so the count is accumulated per
-    successful ``send``.
+    successful ``send``. A short write is never reported as success: a dead
+    listener must not keep consuming a live source.
     """
     sent = 0
     view = memoryview(data)
     while view:
         try:
             count = conn.send(view)
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            return sent
+        except ConnectionResetError as exc:
+            raise SocketFailure("connection-reset", sent, exc) from None
+        except BrokenPipeError as exc:
+            raise SocketFailure("broken-pipe", sent, exc) from None
+        except socket.timeout as exc:
+            raise SocketFailure("write-timeout", sent, exc) from None
+        except OSError as exc:
+            raise SocketFailure("socket-error", sent, exc) from None
         if count <= 0:
-            return sent
+            raise SocketFailure("zero-write", sent)
         sent += count
         view = view[count:]
     return sent
@@ -1215,18 +1708,14 @@ def generate_tone(directory: pathlib.Path, seconds: int = 120) -> Optional[pathl
 
 # ----------------------------------------------------------------------- CLI
 def advertisable(cases: Dict[str, Case], sources: Dict[str, Source]) -> List[Case]:
-    """The cases worth printing: their source warmed *and* validated.
+    """The cases worth printing: audio *and* header reference ready.
 
     A case whose source failed is still served, so a stale URL answers ``503``
     with a reason instead of ``404``, but it is not advertised - a reporter
     should never be invited to test something that cannot work, because the
     failure would be recorded as if the radio had rejected it.
     """
-    return [
-        case
-        for case in cases.values()
-        if sources.get(case.source_name) is not None and sources[case.source_name].usable
-    ]
+    return [case for case in cases.values() if case_status(case, sources).available]
 
 
 def detect_addresses() -> List[str]:
@@ -1279,25 +1768,150 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _write_reporter_files(session: Session, cases: List[Case]) -> List[pathlib.Path]:
+def _write_questionnaire(
+    session: Session, cases: List[Case], sources: Dict[str, Source]
+) -> pathlib.Path:
+    """The form the reporter fills in *while* testing, not inside the archive.
+
+    Written before the first URL is printed so it can be edited in place; the
+    archive picks up the edited copy at shutdown. Asking someone to edit a file
+    that is already inside a finished archive loses their answers.
+    """
+    available = [case for case in cases if case_status(case, sources).available]
+    missing = [case for case in cases if case not in available]
+    lines = [
+        "relay-probe results - fill this in as you go, then send it with the archive.",
+        "",
+        "For each case mark one:",
+        "  plays (audible) / fails / skipped / invalid (infrastructure)",
+        "Add an approximate duration only when you actually heard sound.",
+        "",
+        "Available cases:",
+        "",
+    ]
+    for case in available:
+        kind = "optional" if case.optional else "primary "
+        lines.append(f"{case.case_id}  {kind}  {case.path:<24} ______________________")
+    if missing:
+        lines += [
+            "",
+            "Not available in this session (do not test these; the probe will",
+            "answer 503 and it is not a radio result):",
+            "",
+        ]
+        for case in missing:
+            reason = case_status(case, sources).reason
+            lines.append(f"{case.case_id}  {case.path:<24} unavailable: {reason}")
+    lines += [
+        "",
+        "Direct SomaFM on the radio (the known-good control): plays / fails / not tried",
+        "  ",
+        "Your own converter URL on the radio (same as before this test): plays / fails / not tried",
+        "  ",
+        "Did Airable even reach the probe? (yes / no / unsure): ",
+        "Radio model and firmware, if you know it: ",
+        "Did you make a tcpdump capture? (the .pcap is added to the archive): ",
+        "",
+        "Anything else you noticed (when it stopped, what the display said):",
+        "",
+    ]
+    path = session.directory / "results.txt"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_summary(session: Session, cases: List[Case], sources: Dict[str, Source]) -> pathlib.Path:
+    """Counts that cannot be mistaken for audible playback."""
     summary = session.directory / "summary.txt"
-    summary.write_text(
-        "relay-probe summary\n\n"
-        f"case attempts: {json.dumps(dict(sorted(session.counts.items())), indent=2)}\n",
-        encoding="utf-8",
-    )
-    template = session.directory / "results.txt"
-    template.write_text(
-        "Fill this in and attach it with the archive.\n"
-        "Mark each case: plays / fails / skipped. If it plays, say whether you\n"
-        "actually heard sound, and for how long.\n\n"
-        + "\n".join(f"{case.case_id}  {case.path:<22} __________" for case in cases)
-        + "\n\nDid Airable even reach the probe? (yes / no / unsure): \n"
-        "Did you make a tcpdump capture? Drop the .pcap in this folder before\n"
-        "stopping the probe and it is added to the archive: \n",
-        encoding="utf-8",
-    )
-    return [summary, template]
+    lines = [
+        "relay-probe summary",
+        "",
+        "These are server-side observations only. A connection, an elapsed time",
+        "or a byte count is not evidence that the radio decoded or played audio.",
+        "",
+        "terminal stream attempts (one per connection):",
+        json.dumps(dict(sorted(session.counts.items())), indent=2),
+        "",
+        "preflights (HEAD), never counted as playback:",
+        json.dumps(dict(sorted(session.other_counts["preflight"].items())), indent=2),
+        "",
+        "infrastructure failures (503, 404, refused, errors):",
+        json.dumps(dict(sorted(session.other_counts["infrastructure"].items())), indent=2),
+        "",
+        "status page requests:",
+        json.dumps(dict(sorted(session.other_counts["status"].items())), indent=2),
+        "",
+        "case readiness at shutdown:",
+    ]
+    for case in cases:
+        status = case_status(case, sources)
+        lines.append(
+            f"  {case.case_id} {case.path:<24} "
+            f"{'available' if status.available else 'unavailable: ' + status.reason}"
+        )
+    summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return summary
+
+
+def _print_matrix(
+    args: argparse.Namespace,
+    cases: List[Case],
+    sources: Dict[str, Source],
+    session: Session,
+    addresses: List[str],
+) -> None:
+    """Print exactly what to type, split into primary and optional tests."""
+    ready = [case for case in cases if case_status(case, sources).available]
+    primary = [case for case in ready if not case.optional]
+    optional = [case for case in ready if case.optional]
+    missing = [case for case in cases if case not in ready]
+
+    print("\nReady. Add these to Airable, one station each.\n")
+    print("  Primary cases - test these first, in this order:")
+    for case in primary:
+        print(f"    {case.case_id}  http://{addresses[0]}:{args.port}{case.path}")
+    if optional:
+        print("\n  Optional follow-ups - only if a primary case already plays,")
+        print("  or if the primary results are ambiguous:")
+        for case in optional:
+            print(f"    {case.case_id}  http://{addresses[0]}:{args.port}{case.path}")
+    if missing:
+        print("\n  Not available in this session (the probe answers 503; not a radio result):")
+        for case in missing:
+            print(f"    {case.case_id}  {case.path:<24} {case_status(case, sources).reason}")
+    if len(addresses) > 1:
+        print("\n  This machine has several addresses; the radio must use one on the same LAN:")
+        for address in addresses:
+            print(f"    http://{address}:{args.port}/")
+    print(f"\n  status page: http://{addresses[0]}:{args.port}/status")
+    print(f"  questionnaire: {session.directory / 'results.txt'} (fill it in as you go)")
+
+    radio = args.radio_ip or "RADIO_IP"
+    if sys.platform.startswith("linux"):
+        capture = (
+            f"  sudo tcpdump -ni any -s 0 -w '{session.directory / 'radio.pcap'}' "
+            f"'host {radio} and (tcp port {args.port} or tcp port 8123)'"
+        )
+    else:
+        capture = (
+            f"  sudo tcpdump -ni en0 -s 0 -w '{session.directory / 'radio.pcap'}' "
+            f"'host {radio} and (tcp port {args.port} or tcp port 8123)'"
+        )
+    print("\nOptional packet capture, in a second terminal (tcpdump needs root):")
+    print(capture)
+    print("  Replace RADIO_IP with the radio's address. Not required, and nothing")
+    print("  breaks without it. It captures this port and the converter's, nothing")
+    print("  else. It contains the radio's requests, this machine's IP and some")
+    print("  audio, so check it before attaching it to a public issue.")
+    print("  Stop the capture (Ctrl+C in its terminal) BEFORE stopping the probe,")
+    print("  so the complete file is included in the archive.")
+    if args.radio_ip:
+        print(f"\n  Only {args.radio_ip} may fetch a case (HEAD or GET); the status")
+        print("  page and 404s are not restricted, so you can check the probe yourself.\n")
+    else:
+        print("\n  Any device on this LAN may fetch a case; the status page and 404s are")
+        print("  not restricted. Pass --radio-ip to accept only the radio.\n")
+    print("Stop the probe with Ctrl+C; a results archive is written on exit.\n", flush=True)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1306,120 +1920,145 @@ def main(argv: Optional[List[str]] = None) -> int:
     session = Session(root, echo=not args.quiet)
     all_cases = build_cases()
     cases = {case.path: case for case in all_cases}
+    sources: Dict[str, Source] = {}
+    archive: Optional[pathlib.Path] = None
 
     print(
         "\nrelay-probe is an unauthenticated local diagnostic. Do not expose it to the internet.\n",
         flush=True,
     )
     session.log(f"results: {session.directory}")
-
-    sources: Dict[str, Source] = {}
-    with tempfile.TemporaryDirectory(prefix="relay-probe-") as temp:
-        tempdir = pathlib.Path(temp)
-        if args.no_tone:
-            cases.pop("/tone.mp3", None)
-        else:
-            tone = generate_tone(tempdir)
-            if tone is None:
-                session.log("S7 tone: skipped (ffmpeg not available)")
+    session.record(
+        {
+            "event": "session",
+            "revision": probe_revision(),
+            "version": probe_version(),
+            "version_source": probe_version_source(),
+            "options": {
+                key: value
+                for key, value in vars(args).items()
+                if key not in {"quiet"} and not (key.endswith("url") and value)
+            },
+            "upstream": redact_url(args.upstream),
+            "converter_url": redact_url(args.converter_url),
+            "python": sys.version.split()[0],
+            "platform": sys.platform,
+        }
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="relay-probe-") as temp:
+            tempdir = pathlib.Path(temp)
+            if args.no_tone:
                 cases.pop("/tone.mp3", None)
             else:
-                sources["tone"] = ToneSource("tone", tone)
+                tone = generate_tone(tempdir)
+                if tone is None:
+                    session.log("S7 tone: skipped (ffmpeg not available)")
+                    cases.pop("/tone.mp3", None)
+                else:
+                    sources["tone"] = ToneSource("tone", tone)
 
-        sources["soma"] = Source(
-            "soma", args.upstream, prebuffer=args.prebuffer, max_buffer=args.max_buffer
-        )
-        if args.no_converter:
-            cases.pop("/bbc.mp3", None)
-            cases.pop("/bbc-converter.mp3", None)
-        else:
-            sources["bbc"] = Source(
-                "bbc", args.converter_url, prebuffer=args.prebuffer, max_buffer=args.max_buffer
+            sources["soma"] = Source(
+                "soma", args.upstream, prebuffer=args.prebuffer, max_buffer=args.max_buffer
+            )
+            if args.no_converter:
+                cases.pop("/bbc.mp3", None)
+                cases.pop("/bbc-converter.mp3", None)
+            else:
+                sources["bbc"] = Source(
+                    "bbc", args.converter_url, prebuffer=args.prebuffer, max_buffer=args.max_buffer
+                )
+
+            for source in sources.values():
+                source.start()
+            session.log(f"warming {len(sources)} source(s) ...")
+            for name, source in sources.items():
+                source.wait_ready(args.ready_timeout)
+                if not source.usable:
+                    session.log(f"source {name}: NOT READY ({source.error or 'timeout'})")
+                else:
+                    info = source.format
+                    session.log(
+                        f"source {name}: ready - {info.get('bitrate_kbps')} kbit/s, "
+                        f"{info.get('sample_rate')} Hz, {info.get('channels')}, "
+                        f"{info.get('frames')} frames validated, "
+                        f"{len(source.buffer) // 1024} KiB buffered"
+                    )
+                session.record({"event": "source", **source.summary()})
+
+            # Written before any URL is printed: the reporter edits it in place
+            # and the archive picks up the edited copy.
+            _write_questionnaire(session, list(cases.values()), sources)
+
+            if not advertisable(cases, sources):
+                session.log("no usable case: check the upstream and converter URLs")
+                print(
+                    "\nNo case can be served: every source failed to warm.\n"
+                    f"The reasons are in {session.directory / 'console.log'}; the archive\n"
+                    "still contains the source errors, which is what to send.\n",
+                    flush=True,
+                )
+                return 1
+
+            server = ProbeServer(
+                cases=cases,
+                sources=sources,
+                session=session,
+                label=args.label,
+                bitrate_kbps=args.bitrate,
+                burst=args.burst,
+                allow_radio=args.radio_ip,
             )
 
-        for source in sources.values():
-            source.start()
-        session.log(f"warming {len(sources)} source(s) ...")
-        for name, source in sources.items():
-            source.wait_ready(args.ready_timeout)
-            if source.error is not None or not source.ready.is_set():
-                session.log(f"source {name}: NOT READY ({source.error or 'timeout'})")
-            else:
-                info = source.format
-                session.log(
-                    f"source {name}: ready - {info.get('bitrate_kbps')} kbit/s, "
-                    f"{info.get('sample_rate')} Hz, {info.get('channels')}, "
-                    f"{info.get('frames')} frames validated, "
-                    f"{len(source.buffer) // 1024} KiB buffered"
-                )
-            session.record({"event": "source", **source.summary()})
+            addresses = detect_addresses() or ["127.0.0.1"]
+            _print_matrix(args, list(cases.values()), sources, session, addresses)
+            session.record(
+                {
+                    "event": "matrix",
+                    "port": args.port,
+                    "addresses": addresses,
+                    "cases": [case.as_dict() for case in cases.values()],
+                    "readiness": {
+                        case.case_id: case_status(case, sources).as_dict()
+                        for case in cases.values()
+                    },
+                    "sources": [source.summary() for source in sources.values()],
+                }
+            )
 
-        ready_cases = advertisable(cases, sources)
-        if not ready_cases:
-            session.log("no usable cases: check the upstream and converter URLs")
-            session.close()
-            return 1
-
-        server = ProbeServer(
-            cases=cases,
-            sources=sources,
-            session=session,
-            label=args.label,
-            bitrate_kbps=args.bitrate,
-            burst=args.burst,
-            allow_radio=args.radio_ip,
-        )
-
-        addresses = detect_addresses() or ["127.0.0.1"]
-        print("\nReady. Add these to Airable (the case labels help match results):\n")
-        for case in ready_cases:
-            print(f"  {case.case_id}  http://{addresses[0]}:{args.port}{case.path}")
-        radio = args.radio_ip or "<radio-ip>"
-        iface = "any" if sys.platform.startswith("linux") else "en0"
-        print(f"\n  status page: http://{addresses[0]}:{args.port}/status")
-        print(
-            "\nOptional capture, in a second terminal (tcpdump needs root):\n"
-            f"  sudo tcpdump -i {iface} -s 0 -w {session.directory}/radio.pcap host {radio}\n"
-            "Not required, and nothing breaks without it. If you make one it is added\n"
-            "to the archive. It contains the radio's requests, this machine's IP and\n"
-            "some audio, so check it before attaching it to a public issue.\n"
-        )
-        print("Stop with Ctrl+C; a results archive is written on exit.\n", flush=True)
-        session.record(
-            {
-                "event": "matrix",
-                "port": args.port,
-                "addresses": addresses,
-                "cases": [case.as_dict() for case in ready_cases],
-                "sources": [source.summary() for source in sources.values()],
-            }
-        )
-
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((args.host, args.port))
-        listener.listen(16)
-        listener.settimeout(0.5)
-        try:
-            while True:
-                try:
-                    conn, addr = listener.accept()
-                except socket.timeout:
-                    continue
-                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                threading.Thread(target=server.handle, args=(conn, addr), daemon=True).start()
-        except KeyboardInterrupt:
-            print("\nstopping ...", flush=True)
-        finally:
-            server.stop()
-            listener.close()
-            for source in sources.values():
-                source.stop()
-
-    archive = session.archive(_write_reporter_files(session, all_cases))
-    session.log(f"results archive: {archive}")
-    print(f"\nResults archive: {archive}", flush=True)
-    session.close()
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((args.host, args.port))
+            listener.listen(16)
+            listener.settimeout(0.5)
+            try:
+                while True:
+                    try:
+                        conn, addr = listener.accept()
+                    except socket.timeout:
+                        continue
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    threading.Thread(target=server.handle, args=(conn, addr), daemon=True).start()
+            except KeyboardInterrupt:
+                print("\nstopping ...", flush=True)
+            finally:
+                # Order matters: stop accepting, let live handlers write their
+                # terminal record, then stop the sources and archive.
+                server.stop()
+                listener.close()
+                stuck = server.wait_idle(5.0)
+                if stuck:
+                    session.log(f"handlers still running at shutdown: {', '.join(stuck)}")
+                for source in sources.values():
+                    source.stop()
+    finally:
+        # Written even when startup failed: an archive with the source errors is
+        # the evidence, and a bare console log is not something to send.
+        summary = _write_summary(session, list(cases.values()), sources)
+        archive = session.archive([summary, session.directory / "results.txt"])
+        session.log(f"results archive: {archive}")
+        print(f"\nResults archive: {archive}", flush=True)
+        session.close()
     return 0
 
 

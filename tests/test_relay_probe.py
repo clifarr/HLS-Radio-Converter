@@ -552,12 +552,12 @@ def _records(fixture: _ServerFixture, event: str) -> List[Dict[str, Any]]:
 def test_every_attempt_is_recorded_with_sanitised_fields(probe_server):
     probe_server.request(_get("/soma.mp3", headers={"User-Agent": "FSL IR/0.1"}))
     probe_server.request(_get("/nope.mp3"), read_bytes=1)
-    records = _records(probe_server, "stream") + _records(probe_server, "not-found")
-    stream = next(r for r in records if r.get("event") == "stream")
+    records = _records(probe_server, "stream-start") + _records(probe_server, "not-found")
+    stream = next(r for r in records if r.get("event") == "stream-start")
     assert stream["case"] == "S1"
     assert stream["user_agent"] == "FSL IR/0.1"
     assert stream["header_bytes"] > 0
-    assert "time_to_first_write_ms" in stream
+    assert "time_to_headers_ms" in stream
     assert _records(probe_server, "not-found"), "an unknown path must be recorded"
     # Nothing that could leak a credential or a token.
     for record in records:
@@ -600,7 +600,7 @@ def test_an_unready_source_answers_503(probe, tmp_path):
         records = [
             __import__("json").loads(line) for line in session.jsonl.read_text().splitlines()
         ]
-        assert any(record.get("event") == "not-ready" for record in records)
+        assert any(record.get("event") == "unavailable" for record in records)
         session.close()
     finally:
         dead.stop()
@@ -639,3 +639,623 @@ def test_a_capture_dropped_in_the_results_folder_joins_the_archive(probe, tmp_pa
     assert "radio.pcap" in names
     assert "results.txt" in names
     assert "console.log" in names
+
+
+# --------------------------------------------------- terminal socket behaviour
+def _wait_records(session, event: str, *, timeout: float = 8.0, count: int = 1):
+    """Records of one event, waiting until *count* of them exist."""
+    deadline = time.monotonic() + timeout
+    while True:
+        records = [
+            __import__("json").loads(line)
+            for line in session.jsonl.read_text().splitlines()
+            if line.strip()
+        ]
+        matching = [record for record in records if record.get("event") == event]
+        if len(matching) >= count or time.monotonic() > deadline:
+            return matching, records
+        time.sleep(0.02)
+
+
+def _rst_close(sock: socket.socket) -> None:
+    """Close with SO_LINGER 0, which sends an RST instead of a FIN."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, __import__("struct").pack("ii", 1, 0))
+    sock.close()
+
+
+def _read_head(sock: socket.socket) -> bytes:
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def test_a_client_reset_ends_the_attempt_promptly(probe_server):
+    """A dead listener must stop the handler, not be fed a live source forever."""
+    sock = socket.create_connection(("127.0.0.1", probe_server.port), timeout=5)
+    sock.sendall(_get("/soma.mp3", headers={"User-Agent": "FSL IR2.11"}))
+    head = _read_head(sock)
+    assert head.startswith(b"HTTP/1.0 200 OK")
+    with __import__("contextlib").suppress(OSError):
+        sock.recv(4096)
+    _rst_close(sock)
+
+    terminal, records = _wait_records(probe_server.session, "stream-end", timeout=10)
+    assert terminal, "no terminal record after a reset"
+    final = terminal[0]
+    assert final["terminal_reason"] in {
+        "connection-reset",
+        "broken-pipe",
+        "socket-error",
+        "zero-write",
+    }, final
+    starts = [record for record in records if record.get("event") == "stream-start"]
+    assert starts and starts[0]["connection"] == final["connection"]
+    # Bytes are labelled as accepted locally, never as received or played.
+    assert final["bytes_accepted"] == final["headers_accepted"] + final["audio_accepted"]
+    assert "failure_detected_ms" in final
+    # Exactly one terminal record: the single finalisation path must not double up.
+    time.sleep(1.0)
+    again, _ = _wait_records(probe_server.session, "stream-end", timeout=0.1)
+    assert len(again) == len(terminal), "a second terminal record was written"
+    assert probe_server.server._active == 0, "the handler did not release its slot"
+
+
+def test_rapid_resets_leave_the_server_usable(probe_server):
+    """A reconnecting radio must not leak handlers or wedge a later listener."""
+    for version in ("HTTP/1.0", "HTTP/1.1"):
+        for agent in ("FSL IR2.11", "FSL IR/0.1"):
+            sock = socket.create_connection(("127.0.0.1", probe_server.port), timeout=5)
+            sock.sendall(_get("/soma.mp3", version=version, headers={"User-Agent": agent}))
+            _read_head(sock)
+            _rst_close(sock)
+    _wait_records(probe_server.session, "stream-end", timeout=10, count=4)
+    deadline = time.monotonic() + 10
+    while probe_server.server._active and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert probe_server.server._active == 0
+
+    # A normal listener afterwards still gets real audio.
+    data = probe_server.request(_get("/soma.mp3"))
+    head, _, body = data.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.0 200 OK")
+    assert probe_server.probe.describe_stream(body)["ok"] is True
+
+
+class _ScriptedSocket:
+    """A socket whose ``send`` fails exactly where a test wants it to."""
+
+    def __init__(self, limit: int, error: BaseException | None = None) -> None:
+        self.limit = limit
+        self.error = error
+        self.sent = 0
+        self.calls = 0
+
+    def send(self, view) -> int:
+        self.calls += 1
+        if self.sent >= self.limit:
+            if self.error is not None:
+                raise self.error
+            return 0
+        count = min(len(view), self.limit - self.sent)
+        self.sent += count
+        return count
+
+
+def _warm_source(probe: ModuleType, upstream_url: str, *, prebuffer: int = 16384):
+    source = probe.Source("soma", upstream_url, prebuffer=prebuffer, max_buffer=65536)
+    source.start()
+    assert source.wait_ready(10.0) is True
+    assert source.usable is True, source.error
+    return source
+
+
+def _bare_server(probe, tmp_path, source, *, burst: int = 16384):
+    session = probe.Session(tmp_path, echo=False)
+    cases = {case.path: case for case in probe.build_cases()}
+    server = probe.ProbeServer(
+        cases=cases,
+        sources={"soma": source},
+        session=session,
+        label="T",
+        bitrate_kbps=128,
+        burst=burst,
+    )
+    return server, session
+
+
+def test_send_all_reports_terminal_failures_with_the_accepted_count(probe):
+    import errno
+
+    cases = [
+        (ConnectionResetError(errno.ECONNRESET, "reset"), "connection-reset"),
+        (BrokenPipeError(errno.EPIPE, "pipe"), "broken-pipe"),
+        (socket.timeout("timed out"), "write-timeout"),
+        (OSError(errno.EHOSTUNREACH, "unreachable"), "socket-error"),
+    ]
+    for error, expected in cases:
+        fake = _ScriptedSocket(10, error)
+        with __import__("pytest").raises(probe.SocketFailure) as caught:
+            probe._send_all(fake, b"x" * 100)
+        assert caught.value.reason == expected
+        assert caught.value.written == 10
+        assert caught.value.detail()["exception"] == type(error).__name__
+
+    zero = _ScriptedSocket(0)
+    with __import__("pytest").raises(probe.SocketFailure) as caught:
+        probe._send_all(zero, b"x" * 10)
+    assert caught.value.reason == "zero-write"
+    assert caught.value.written == 0
+
+    good = _ScriptedSocket(100)
+    assert probe._send_all(good, b"x" * 100) == 100
+
+
+def test_a_reset_inside_the_header_block_is_accounted(probe, tmp_path, fake_upstream):
+    source = _warm_source(probe, fake_upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    case = server.cases["/soma.mp3"]
+    headers = server._headers_for(case, "HTTP/1.0")
+    limit = 40
+    assert limit < len(headers)
+    try:
+        server._serve_case(
+            _ScriptedSocket(limit, ConnectionResetError(104, "reset")),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1234", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        terminal, _ = _wait_records(session, "stream-end", timeout=2)
+        final = terminal[0]
+        assert final["terminal_reason"] == "connection-reset"
+        assert final["headers_accepted"] == limit
+        assert final["audio_accepted"] == 0
+        assert final["failure_detected_ms"] >= 0
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_a_reset_inside_the_initial_burst_is_accounted(probe, tmp_path, fake_upstream):
+    source = _warm_source(probe, fake_upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    case = server.cases["/soma.mp3"]
+    headers = server._headers_for(case, "HTTP/1.0")
+    try:
+        server._serve_case(
+            _ScriptedSocket(len(headers) + 100, BrokenPipeError(32, "pipe")),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1234", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        terminal, _ = _wait_records(session, "stream-end", timeout=2)
+        final = terminal[0]
+        assert final["terminal_reason"] == "broken-pipe"
+        assert final["headers_accepted"] == len(headers)
+        assert final["audio_accepted"] == 100
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_a_reset_later_in_the_body_is_a_separate_outcome(probe, tmp_path):
+    """A failure after a successful burst must not be reported as a start failure."""
+    upstream = _FakeUpstream(mp3_stream(200))
+    upstream.start()
+    source = _warm_source(probe, upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    case = server.cases["/soma.mp3"]
+    headers = server._headers_for(case, "HTTP/1.0")
+    limit = len(headers) + 16384 + 500
+    try:
+        server._serve_case(
+            _ScriptedSocket(limit, ConnectionResetError(104, "reset")),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1234", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        terminal, records = _wait_records(session, "stream-end", timeout=5)
+        final = terminal[0]
+        assert final["terminal_reason"] == "connection-reset"
+        assert final["headers_accepted"] == len(headers)
+        assert final["audio_accepted"] == 16384 + 500
+        starts = [r for r in records if r.get("event") == "stream-start"]
+        assert starts and starts[0]["connection"] == final["connection"]
+    finally:
+        source.stop()
+        upstream.stop()
+        session.close()
+
+
+# ------------------------------------------------------------ delivery policy
+def test_the_body_after_the_burst_is_paced_not_dumped(probe, tmp_path):
+    """A 200 KiB prebuffer must not arrive as an immediate second burst."""
+    upstream = _FakeUpstream(mp3_stream(1200))  # ~500 KiB, far more than the ring
+    upstream.start()
+    source = _warm_source(probe, upstream.start(), prebuffer=200 * 1024)
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+    thread.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/soma.mp3"))
+        sock.settimeout(0.5)
+        data = b""
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                chunk = sock.recv(65536)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            data += chunk
+        sock.close()
+        head, _, body = data.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.0 200 OK")
+        # 16 KiB burst + ~3 s at 128 kbit/s = 48 KiB, plus a generous LAN slack.
+        assert len(body) < 16384 + 48000 + 65536, f"unpaced delivery: {len(body)} bytes in 3 s"
+        assert len(body) > 16384, "the paced body never arrived"
+        assert probe.describe_stream(body)["ok"] is True
+        terminal, _ = _wait_records(session, "stream-end", timeout=10)
+        assert terminal and terminal[0]["rate_source"] == "measured-frame-header"
+        assert terminal[0]["delivery_policy"] == "cbr-paced"
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        upstream.stop()
+        session.close()
+
+
+def test_the_body_delay_case_sends_headers_first_then_waits(probe, tmp_path, fake_upstream):
+    """S9 must not put a single body byte on the wire before the delay expires."""
+    source = _warm_source(probe, fake_upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+    thread.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/soma-body-delay.mp3"))
+        sock.settimeout(2.0)
+        head = _read_head(sock)
+        assert head.startswith(b"HTTP/1.0 200 OK")
+        assert head.endswith(b"\r\n\r\n")
+        # Nothing may follow the terminator during the deliberate delay.
+        sock.settimeout(0.15)
+        with __import__("pytest").raises(socket.timeout):
+            sock.recv(1)
+        sock.settimeout(3.0)
+        first = sock.recv(4096)
+        assert first, "no audio after the body delay"
+        sock.close()
+        terminal, _ = _wait_records(session, "stream-end", timeout=10)
+        final = terminal[0]
+        assert final["body_delay_s"] == 0.25
+        gap = final["first_audio_write_ms"] - final["first_header_write_ms"]
+        assert gap >= 200, f"headers and audio were not separated: {gap} ms"
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        session.close()
+
+
+def test_the_delay_case_delays_the_whole_response(probe, tmp_path, fake_upstream):
+    """S8 waits before the combined write; S9 waits between headers and audio."""
+    source = _warm_source(probe, fake_upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+    thread.start()
+    try:
+        started = time.monotonic()
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/soma-delay.mp3"))
+        _read_head(sock)
+        elapsed = time.monotonic() - started
+        sock.close()
+        assert elapsed >= 0.2, f"the response was not delayed: {elapsed:.3f}s"
+        terminal, _ = _wait_records(session, "stream-end", timeout=10)
+        assert terminal[0]["delay_s"] == 0.25
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        session.close()
+
+
+# ---------------------------------------------------------------- readiness
+def test_a_case_needs_both_its_audio_and_its_header_reference(probe):
+    """S5 and S7 cannot be offered when the SomaFM header reference failed."""
+    soma = probe.Source("soma", "http://127.0.0.1:1/x", prebuffer=8192, max_buffer=16384)
+    bbc = probe.Source("bbc", "http://127.0.0.1:1/x", prebuffer=8192, max_buffer=16384)
+    tone = probe.Source("tone", "http://127.0.0.1:1/x", prebuffer=8192, max_buffer=16384)
+    for source in (soma, bbc, tone):
+        source.start()
+    try:
+        for source in (soma, bbc, tone):
+            source.wait_ready(3.0)
+        # Pretend the converter and tone warmed even though SomaFM did not.
+        for source in (bbc, tone):
+            source.error = None
+            source.format = {"ok": True, "bitrate_kbps": 128}
+            source.ready.set()
+        cases = {case.path: case for case in probe.build_cases()}
+        ready = {
+            case.case_id
+            for case in probe.advertisable(cases, {"soma": soma, "bbc": bbc, "tone": tone})
+        }
+        assert ready == {"S6"}, ready
+        status = probe.case_status(cases["/bbc.mp3"], {"soma": soma, "bbc": bbc, "tone": tone})
+        assert status.available is False
+        assert status.audio_ready is True and status.header_ready is False
+        assert "headers" in status.reason
+        converter = probe.case_status(cases["/bbc-converter.mp3"], {"bbc": bbc})
+        assert converter.available is True
+    finally:
+        for source in (soma, bbc, tone):
+            source.stop()
+
+
+def test_a_captured_header_reference_survives_its_source_dying(probe):
+    """A frozen header sample is usable, but must be flagged as frozen."""
+    soma = probe.Source("soma", "http://127.0.0.1:1/x", prebuffer=8192, max_buffer=16384)
+    tone = probe.Source("tone", "http://127.0.0.1:1/x", prebuffer=8192, max_buffer=16384)
+    for source in (soma, tone):
+        source.start()
+    try:
+        for source in (soma, tone):
+            source.wait_ready(3.0)
+        soma.meta = {"headers": [("Server", "Icecast 2.4.4")], "http_version": "1.0"}
+        soma.error = "ConnectionResetError: later failure"
+        tone.error = None
+        tone.format = {"ok": True, "bitrate_kbps": 128}
+        tone.ready.set()
+        cases = {case.path: case for case in probe.build_cases()}
+        status = probe.case_status(cases["/tone.mp3"], {"soma": soma, "tone": tone})
+        assert status.available is True
+        assert status.frozen_header is True
+        assert probe.advertisable(cases, {"soma": soma, "tone": tone})
+    finally:
+        for source in (soma, tone):
+            source.stop()
+
+
+def test_a_source_that_ends_before_a_full_burst_answers_503(probe, tmp_path):
+    """A 200 with a token body is the failure mode this probe exists to avoid."""
+    upstream = _FakeUpstream(mp3_stream(4))  # ~1.7 KiB, less than one burst
+    upstream.start()
+    source = _warm_source(probe, upstream.start(), prebuffer=8192)
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+    thread.start()
+    try:
+        response = _request_port(port, _get("/soma.mp3"))
+        thread.join(timeout=5)
+        assert response.startswith(b"HTTP/1.1 503"), response[:60]
+        assert b"insufficient source audio" in response
+        records = [
+            __import__("json").loads(line) for line in session.jsonl.read_text().splitlines()
+        ]
+        assert any(record.get("event") == "insufficient-audio" for record in records)
+        assert not any(record.get("event") == "stream-start" for record in records)
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        upstream.stop()
+        session.close()
+
+
+def test_a_finite_source_ends_cleanly_and_shutdown_is_a_distinct_reason(
+    probe, tmp_path, fake_upstream
+):
+    source = _warm_source(probe, fake_upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    port = listener.getsockname()[1]
+
+    def accept_once() -> None:
+        server.handle(*listener.accept())
+
+    finite = threading.Thread(target=accept_once, daemon=True)
+    finite.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/soma.mp3"))
+        sock.settimeout(2.0)
+        data = b""
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+        sock.close()
+        finite.join(timeout=10)
+        terminal, _ = _wait_records(session, "stream-end", timeout=5)
+        assert terminal[0]["terminal_reason"] == "source-ended"
+        assert session.counts["S1"] == 1
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        session.close()
+
+
+def test_a_disconnect_during_the_deliberate_delay_is_terminal(probe, tmp_path, fake_upstream):
+    """A reset inside S9's gap must still produce one terminal record."""
+    source = _warm_source(probe, fake_upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+    thread.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/soma-body-delay.mp3"))
+        _read_head(sock)
+        _rst_close(sock)  # inside the 250 ms gap, before any audio
+        terminal, _ = _wait_records(session, "stream-end", timeout=10)
+        assert terminal, "a reset during the delay left no terminal record"
+        assert terminal[0]["terminal_reason"] in {
+            "connection-reset",
+            "broken-pipe",
+            "socket-error",
+            "zero-write",
+        }
+        assert terminal[0]["audio_accepted"] == 0
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        session.close()
+
+
+def test_shutdown_while_a_listener_is_active_archives_its_final_record(
+    probe, tmp_path, fake_upstream
+):
+    source = _warm_source(probe, fake_upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+    thread.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/soma.mp3"))
+        _read_head(sock)
+        _wait_records(session, "stream-start", timeout=5)
+        server.stop()
+        listener.close()
+        stuck = server.wait_idle(5.0)
+        assert stuck == [], f"handlers did not finish: {stuck}"
+        with __import__("contextlib").suppress(OSError):
+            sock.close()
+        terminal, _ = _wait_records(session, "stream-end", timeout=5)
+        assert terminal and terminal[0]["terminal_reason"] == "server-stopping"
+        assert session.counts["S1"] == 1, session.counts
+        archive = session.archive([])
+        with __import__("tarfile").open(archive) as tar:
+            names = tar.getnames()
+            handle = tar.extractfile("attempts.jsonl")
+            assert handle is not None
+            events = [__import__("json").loads(line) for line in handle.read().splitlines()]
+        assert "attempts.jsonl" in names
+        assert any(event.get("event") == "stream-end" for event in events)
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_an_unavailable_case_answers_503_for_get_and_head(probe, tmp_path):
+    dead = probe.Source("soma", "http://127.0.0.1:1/x", prebuffer=8192, max_buffer=16384)
+    dead.start()
+    try:
+        dead.wait_ready(3.0)
+        server, session = _bare_server(probe, tmp_path, dead)
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(2)
+        port = listener.getsockname()[1]
+        threads = [
+            threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        get = _request_port(port, _get("/soma.mp3"))
+        head = _request_port(port, b"HEAD /soma.mp3 HTTP/1.1\r\nHost: x\r\n\r\n")
+        for thread in threads:
+            thread.join(timeout=5)
+        assert get.startswith(b"HTTP/1.1 503"), get[:60]
+        assert head.startswith(b"HTTP/1.1 503"), head[:60]
+        records = [
+            __import__("json").loads(line) for line in session.jsonl.read_text().splitlines()
+        ]
+        events = {record.get("event") for record in records}
+        assert "unavailable" in events and "head-unavailable" in events
+        assert "stream-start" not in events
+        # A preflight is not a playback attempt in the summary.
+        assert session.counts.get("S1", 0) == 0
+        assert session.other_counts["preflight"]["S1"] == 1
+    finally:
+        dead.stop()
+
+
+def test_startup_failure_still_writes_a_diagnostic_archive(probe, tmp_path):
+    """No usable source must not mean no evidence: the archive is the report."""
+    results = tmp_path / "results"
+    code = probe.main(
+        [
+            "--port",
+            "0",
+            "--no-converter",
+            "--no-tone",
+            "--upstream",
+            "http://127.0.0.1:1/x",
+            "--ready-timeout",
+            "1",
+            "--results-dir",
+            str(results),
+            "--quiet",
+        ]
+    )
+    assert code == 1
+    session_dirs = list(results.iterdir())
+    assert len(session_dirs) == 1
+    archive = session_dirs[0] / "relay-probe-results.tar.gz"
+    assert archive.exists()
+    with __import__("tarfile").open(archive) as tar:
+        names = set(tar.getnames())
+    assert {"attempts.jsonl", "console.log", "summary.txt"} <= names
+    console = (session_dirs[0] / "console.log").read_text()
+    assert "NOT READY" in console
+    assert "no usable case" in console
+
+
+def test_the_questionnaire_lists_available_cases_before_testing(probe, tmp_path, fake_upstream):
+    source = _warm_source(probe, fake_upstream.start())
+    session = probe.Session(tmp_path, echo=False)
+    try:
+        cases = list(probe.build_cases())
+        path = probe._write_questionnaire(session, cases, {"soma": source})
+        text = path.read_text()
+        assert "S1" in text and "S3" in text
+        assert "plays (audible)" in text
+        # Cases whose audio or header reference is missing are called out.
+        assert "unavailable" in text
+        assert "S5" in text.split("unavailable")[1] or "S5" in text
+    finally:
+        source.stop()
+        session.close()

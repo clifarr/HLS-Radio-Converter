@@ -45,7 +45,7 @@ a change.
   [docs/icecast-wire.md](docs/icecast-wire.md).
 - **`scripts/relay-probe.py` became a one-run comparison matrix.** The first
   version served one header block over one station's bytes; the rewrite serves
-  eight fixed paths that differ in exactly one property - known-good audio
+  fixed paths that differ in exactly one property - known-good audio
   behind our headers, our audio behind known-good headers, the path with and
   without `.mp3`, an `HTTP/1.1` status line, a locally generated MP3, and a
   250 ms startup delay - so a radio that plays some and rejects others names
@@ -57,6 +57,32 @@ a change.
   exact response header block, time to first byte, audio format and close
   reason. Ctrl+C writes a summary, a reporter questionnaire and a `.tar.gz`
   bundle.
+- **The probe now records what a reset actually does.** A socket write failure
+  is terminal: the handler stops, releases its slot and writes exactly one
+  terminal record naming `connection-reset`, `broken-pipe`, `write-timeout`,
+  `zero-write`, `socket-error`, `source-ended`, `source-error`,
+  `server-stopping` or `internal-error`, with the exception type and errno and
+  the bytes the *local socket* accepted (never claimed as received, decoded or
+  played). The start record is written before the first write, so a reset during
+  the burst still leaves the case, request and exact header block behind.
+  Concurrency is bounded, shutdown closes live sockets and waits for their
+  final records before archiving, and summary counts are per connection rather
+  than per log line.
+- **A case needs usable audio and a header reference.** Readiness is one rule
+  shared by the banner, `/status`, HEAD and GET: converter-style cases need
+  their own audio, upstream-style cases also need a captured header reference,
+  and a case that cannot be served is not advertised and answers `503` with the
+  reason. A source that ends before a full burst now returns `503` instead of a
+  `200` with a token body. A captured reference may outlive its source, but the
+  log then marks it frozen.
+- **S9 separates the two latency questions.** S8 delays the whole response; S9
+  sends the headers immediately and delays only the audio, so time-to-response
+  and header-to-first-audio can be told apart. Both are optional follow-ups.
+- **Delivery is paced, not dumped.** After the immediate 16 KiB burst, every
+  controlled case is delivered at the source's measured CBR rate, so a 256 KiB
+  prebuffer cannot arrive as an uncontrolled second burst. Overruns re-align to
+  a frame boundary and record the discontinuity. The policy, rate, rate source
+  and actual burst size are in the bundle.
 - **Per-listener diagnostics.** Incoming attempts log the method, peer, HTTP
   version, route, metadata request, selected wire profile, time to headers,
   time to first audio and the close reason. Rejections are rate-limited per
