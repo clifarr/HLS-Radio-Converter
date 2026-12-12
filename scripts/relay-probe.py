@@ -103,7 +103,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 #: The known-working control the reporter confirmed on the Pure.
 DEFAULT_UPSTREAM = "http://ice2.somafm.com/groovesalad-128-mp3"
@@ -1421,8 +1421,11 @@ class ProbeServer:
 
         terminal: Dict[str, Any] = {}
         reason = "internal-error"
-        headers_sent = 0
-        audio_sent = 0
+        # One authority for accepted bytes: the initial write, every body write
+        # and the partial count carried by a failure all pass through it, so a
+        # long clean stream cannot end up reporting only its burst.
+        totals = ByteTotals()
+        header_bytes = len(headers)
         try:
             if case.delay:
                 # S8: delay the whole response, headers included.
@@ -1430,43 +1433,44 @@ class ProbeServer:
             if case.body_delay:
                 # S9: headers now, no body byte before the delay expires.
                 write_at = time.monotonic()
-                headers_sent = _send_all(conn, headers)
+                totals.record(_send_all(conn, headers), header_bytes=header_bytes)
                 record["first_header_write_ms"] = round((write_at - started) * 1000, 2)
                 self._sleep(case.body_delay)
                 write_at = time.monotonic()
-                audio_sent = _send_all(conn, burst)
+                totals.record(_send_all(conn, burst), header_bytes=header_bytes)
                 record["first_audio_write_ms"] = round((write_at - started) * 1000, 2)
             else:
                 write_at = time.monotonic()
-                accepted = _send_all(conn, headers + burst)
-                headers_sent = min(accepted, len(headers))
-                audio_sent = max(accepted - len(headers), 0)
+                totals.record(_send_all(conn, headers + burst), header_bytes=header_bytes)
                 # One application write: the header and audio attempt times are
                 # the same instant by construction, and recorded as such.
                 record["first_header_write_ms"] = round((write_at - started) * 1000, 2)
                 record["first_audio_write_ms"] = record["first_header_write_ms"]
             record.update(
-                headers_accepted=headers_sent,
-                audio_accepted=audio_sent,
+                headers_accepted=totals.headers_accepted,
+                audio_accepted=totals.audio_accepted,
                 write_complete_ms=round((time.monotonic() - started) * 1000, 2),
             )
             self.session.log(
                 f"[{case.case_id}] {case.path} ua={record.get('user_agent') or '-'} "
-                f"hdr={headers_sent}B audio={audio_sent}B "
+                f"hdr={totals.headers_accepted}B audio={totals.audio_accepted}B "
                 f"in {record['first_audio_write_ms']:.1f}ms"
             )
             reason = self._stream_body(
-                conn, case, cursor, burst=burst, rate_bps=rate_bps, record=record
+                conn,
+                case,
+                cursor,
+                burst=burst,
+                rate_bps=rate_bps,
+                record=record,
+                totals=totals,
+                header_bytes=header_bytes,
             )
         except SocketFailure as exc:
             # A local shutdown closes the socket under the handler, so the write
             # fails with a socket error that is ours, not the radio's.
             reason = "server-stopping" if self._stopping.is_set() else exc.reason
-            # The bytes accepted by the failing write are still ours to account.
-            if exc.written:
-                accepted = min(exc.written, max(len(headers) - headers_sent, 0))
-                headers_sent += accepted
-                audio_sent += max(exc.written - accepted, 0)
+            totals.record(exc.written, header_bytes=header_bytes)
             terminal.update(exc.detail())
             if reason != exc.reason:
                 terminal["socket_reason"] = exc.reason
@@ -1474,7 +1478,7 @@ class ProbeServer:
             self.session.log(
                 f"[{case.case_id}] socket failed: {exc.reason}"
                 + (f" ({type(exc.error).__name__})" if exc.error else "")
-                + f" after {headers_sent}B headers, {audio_sent}B audio"
+                + f" after {totals.headers_accepted}B headers, {totals.audio_accepted}B audio"
             )
         except Exception as exc:  # noqa: BLE001 - recorded, never raised outward
             reason = "internal-error"
@@ -1487,9 +1491,9 @@ class ProbeServer:
             final.update(
                 event="stream-end",
                 terminal_reason=reason,
-                headers_accepted=headers_sent,
-                audio_accepted=audio_sent,
-                bytes_accepted=headers_sent + audio_sent,
+                headers_accepted=totals.headers_accepted,
+                audio_accepted=totals.audio_accepted,
+                bytes_accepted=totals.total,
                 duration_s=round(time.monotonic() - started, 3),
                 overruns=cursor.overruns,
                 starved_s=round(cursor.starved_seconds, 3),
@@ -1509,20 +1513,39 @@ class ProbeServer:
         burst: bytes,
         rate_bps: int,
         record: Dict[str, Any],
+        totals: ByteTotals,
+        header_bytes: int,
     ) -> str:
-        """Paced delivery after the burst. Returns the terminal reason."""
-        # The burst already delivered this much audio; the clock starts there so
-        # a 256 KiB backlog cannot follow it at LAN speed as a second burst.
-        audio_clock = time.monotonic()
-        delivered = len(burst)
+        """Paced delivery after the burst. Returns the terminal reason.
+
+        The burst is already on the wire, so the pacer's clock starts when it
+        completes and only post-burst audio is charged to it. A small slice is
+        sent at each cumulative deadline, which is what a live 128 kbit/s
+        station looks like; charging the burst here instead would delay the
+        first slice by a full second and drain the radio's buffer.
+        """
+        pacer = Pacer(rate_bps)
+        pacer.begin()
+        seen_overruns = cursor.overruns
         resync = False
+        carry = b""
         skipped = 0
         discontinuities = 0
+        delivered = 0
         last_log = time.monotonic()
+        # Present from the start, so a failure during the first slice still
+        # leaves a complete, comparable record.
+        record.update(
+            delivery_slice_bytes=pacer.slice_bytes,
+            pacer_rebases=0,
+            skipped_bytes=0,
+            discontinuities=0,
+            audio_delivered=0,
+        )
         while not self._stopping.is_set():
-            chunk = cursor.read(16384, timeout=10.0)
+            chunk = cursor.read(pacer.slice_bytes, timeout=10.0)
             if chunk is None:
-                return "source-ended"
+                break
             if not chunk:
                 if self._stopping.is_set():
                     break
@@ -1530,42 +1553,50 @@ class ProbeServer:
                     last_log = time.monotonic()
                     self.session.log(f"[{case.case_id}] waiting for source data")
                 continue
+            # Compare the *change* in the overrun counter. Treating the
+            # cumulative value as a fresh discontinuity would keep discarding
+            # valid audio after a single skip.
+            if cursor.overruns > seen_overruns:
+                seen_overruns = cursor.overruns
+                resync = True
             if resync:
-                # A cursor overrun skips forward to whatever the ring still
-                # holds, which need not be a frame boundary. Realign rather than
-                # send a partial frame, and record that the audio is discontinuous.
-                boundary = frame_boundary(chunk)
+                # The ring may resume mid-frame. Realign to a frame boundary,
+                # carrying the last few bytes so a header split across two reads
+                # is still found, and record the discontinuity once.
+                boundary = frame_boundary(carry + chunk)
                 if boundary is None:
                     skipped += len(chunk)
+                    carry = (carry + chunk)[-3:]
                     continue
-                skipped += boundary
-                chunk = chunk[boundary:]
+                skipped += boundary - len(carry) if boundary >= len(carry) else 0
+                chunk = (carry + chunk)[boundary:]
+                carry = b""
                 resync = False
                 discontinuities += 1
-            target = audio_clock + (delivered + len(chunk)) / rate_bps
-            while not self._stopping.is_set():
-                remaining = target - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._stopping.wait(min(remaining, 0.25))
-            _send_all(conn, chunk)
+                if not chunk:
+                    continue
+            pacer.wait(len(chunk), self._stopping)
+            if self._stopping.is_set():
+                break
+            totals.record(_send_all(conn, chunk), header_bytes=header_bytes)
+            pacer.charge(len(chunk))
             delivered += len(chunk)
             # Published as it changes: a socket failure unwinds through the
             # caller's finalisation, which must not lose the discontinuity data.
             record.update(
-                audio_delivered=delivered,
                 skipped_bytes=skipped,
                 discontinuities=discontinuities,
+                audio_delivered=delivered,
+                pacer_rebases=pacer.rebases,
             )
-            if cursor.overruns and not resync:
-                resync = True
             if time.monotonic() - last_log > 10.0:
                 last_log = time.monotonic()
                 self.session.log(f"[{case.case_id}] {delivered // 1024} KiB delivered")
         record.update(
-            audio_delivered=delivered,
             skipped_bytes=skipped,
             discontinuities=discontinuities,
+            audio_delivered=delivered,
+            pacer_rebases=pacer.rebases,
         )
         return "server-stopping" if self._stopping.is_set() else "source-ended"
 
@@ -1607,6 +1638,92 @@ class ProbeServer:
             f"Content-Length: {len(body)}\r\n"
             "Connection: close\r\n\r\n" + body
         ).encode()
+
+
+class ByteTotals:
+    """The one authority for bytes accepted by this listener's socket.
+
+    A combined header+body write allocates its accepted prefix to headers
+    first, then to audio; every later body write is entirely audio. Each
+    accepted byte is counted exactly once, whether the write completed, failed
+    part-way, or ended at EOF or shutdown. "Accepted" means the local socket API
+    took the bytes - not that TCP acknowledged them, and not that the radio
+    decoded or played anything.
+    """
+
+    def __init__(self) -> None:
+        self.headers_accepted = 0
+        self.audio_accepted = 0
+
+    def record(self, accepted: int, *, header_bytes: int) -> None:
+        remaining = max(header_bytes - self.headers_accepted, 0)
+        head = min(accepted, remaining)
+        self.headers_accepted += head
+        self.audio_accepted += accepted - head
+
+    @property
+    def total(self) -> int:
+        return self.headers_accepted + self.audio_accepted
+
+
+class Pacer:
+    """Monotonic post-burst schedule, measured in audio bytes, not wall clock.
+
+    The initial burst is deliberately immediate. Its audio is *already
+    delivered*, so charging it to this clock would schedule the next write a
+    full burst-duration later and drain a radio's buffer - manufacturing the
+    very failure a diagnostic is trying to observe. Only post-burst bytes count
+    here; totals live in :class:`ByteTotals`.
+
+    Slices are small (a fraction of a second of audio) so delivery looks like a
+    live station rather than a series of 16 KiB bursts. If the schedule falls
+    more than ``MAX_LAG`` behind - a starved source or a long blocking write -
+    it is rebased instead of catching up at LAN speed.
+    """
+
+    #: Longest allowed catch-up. Anything beyond this is dropped, not dumped.
+    MAX_LAG = 1.0
+
+    def __init__(
+        self,
+        rate_bps: int,
+        *,
+        slice_seconds: float = 0.2,
+        now: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self.rate_bps = max(1, rate_bps)
+        self.slice_bytes = max(1, int(self.rate_bps * slice_seconds))
+        self._now = now or time.monotonic
+        self._start: Optional[float] = None
+        self._delivered = 0
+        self.rebases = 0
+
+    def begin(self) -> None:
+        self._start = self._now()
+        self._delivered = 0
+
+    def deadline(self, size: int) -> float:
+        """When the slice that takes the total to ``_delivered + size`` is due."""
+        start = self._start if self._start is not None else self._now()
+        return start + (self._delivered + size) / self.rate_bps
+
+    def charge(self, size: int) -> None:
+        self._delivered += size
+
+    def wait(self, size: int, stopping: threading.Event) -> None:
+        """Wait for the slice's deadline, rebasing rather than catching up."""
+        target = self.deadline(size)
+        while not stopping.is_set():
+            now = self._now()
+            if now >= target:
+                break
+            stopping.wait(min(target - now, 0.25))
+        now = self._now()
+        if now - target > self.MAX_LAG:
+            # Rebase so this slice is delivered now and the next one is a full
+            # interval away, instead of dumping the backlog at LAN speed.
+            self._start = now - self._delivered / self.rate_bps
+            self.rebases += 1
 
 
 class SocketFailure(Exception):

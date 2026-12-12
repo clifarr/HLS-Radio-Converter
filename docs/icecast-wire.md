@@ -306,11 +306,23 @@ and the probe's own `Server`/version fallback (the frozen dev3 marker when
 `version_source` rather than presented as the live upstream's identity.
 
 Every controlled case is **paced**: the initial burst is deliberately immediate,
-and everything after it is delivered at the source's measured CBR rate
-(16,000 audio bytes/s for 128 kbit/s), so a large prebuffer cannot arrive as an
-uncontrolled second burst. The bundle records the policy, the rate, where the
-rate came from, the actual burst size and any cursor overruns, so a differing
-source can be spotted rather than assumed away.
+and everything after it is delivered at the source's measured CBR rate in small
+slices - 200 ms of audio, 3,200 bytes at 128 kbit/s - so a large prebuffer
+cannot arrive as an uncontrolled second burst. The pacing clock starts when the
+burst completes and counts only post-burst audio; charging the burst to it would
+delay the first slice by a full second and drain the radio's buffer, which would
+manufacture the failure this probe is meant to observe. If delivery falls more
+than a second behind (a starved source or a long blocking write) the schedule is
+rebased rather than allowed to catch up at LAN speed. The bundle records the
+policy, the rate, where the rate came from, the slice size, the actual burst
+size, rebases, cursor overruns and discontinuities, so a differing source can be
+spotted rather than assumed away.
+
+Byte counts in the bundle are **accepted by the local socket**, once each,
+whether the write completed, failed part-way, or ended at EOF or shutdown. They
+are not TCP acknowledgements and not evidence that the radio decoded or played
+anything; a delayed failed write does not date a remote reset, and only a packet
+capture can establish packet timing and direction.
 
 S5 and S6 use `--converter-url`, which defaults to the URL from the issue. A
 case needs **both** usable audio and, for an upstream-style profile, a captured

@@ -697,6 +697,10 @@ def test_a_client_reset_ends_the_attempt_promptly(probe_server):
     # Bytes are labelled as accepted locally, never as received or played.
     assert final["bytes_accepted"] == final["headers_accepted"] + final["audio_accepted"]
     assert "failure_detected_ms" in final
+    # Pacing fields are present even when the failure lands in the first slice.
+    assert final["pacer_rebases"] == 0
+    assert final["discontinuities"] == 0
+    assert final["delivery_slice_bytes"] > 0
     # Exactly one terminal record: the single finalisation path must not double up.
     time.sleep(1.0)
     again, _ = _wait_records(probe_server.session, "stream-end", timeout=0.1)
@@ -1256,6 +1260,309 @@ def test_the_questionnaire_lists_available_cases_before_testing(probe, tmp_path,
         # Cases whose audio or header reference is missing are called out.
         assert "unavailable" in text
         assert "S5" in text.split("unavailable")[1] or "S5" in text
+    finally:
+        source.stop()
+        session.close()
+
+
+# ------------------------------------------------ terminal byte accounting
+def test_successful_body_writes_are_counted_in_the_terminal_total(probe, tmp_path):
+    """A long clean stream must not report only its burst."""
+    upstream = _FakeUpstream(mp3_stream(400))
+    upstream.start()
+    source = _warm_source(probe, upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    case = server.cases["/soma.mp3"]
+    headers = server._headers_for(case, "HTTP/1.0")
+    slice_bytes = probe.Pacer(16000).slice_bytes
+    # header + burst + three full slices + a partial fourth, then a reset.
+    limit = len(headers) + 16384 + 3 * slice_bytes + 500
+    try:
+        server._serve_case(
+            _ScriptedSocket(limit, ConnectionResetError(104, "reset")),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        ends, records = _wait_records(session, "stream-end", timeout=5)
+        final = ends[0]
+        assert final["terminal_reason"] == "connection-reset"
+        assert final["headers_accepted"] == len(headers)
+        assert final["audio_accepted"] == 16384 + 3 * slice_bytes + 500
+        assert final["bytes_accepted"] == final["headers_accepted"] + final["audio_accepted"]
+        starts = [r for r in records if r.get("event") == "stream-start"]
+        assert len(starts) == 1 and len(ends) == 1
+    finally:
+        source.stop()
+        upstream.stop()
+        session.close()
+
+
+def test_a_clean_finite_stream_counts_every_accepted_byte(probe, tmp_path):
+    """The total must equal what the socket actually took, not the burst."""
+    upstream = _FakeUpstream(mp3_stream(200))
+    upstream.start()
+    source = _warm_source(probe, upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+    thread.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/soma.mp3"))
+        sock.settimeout(3)
+        data = b""
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+        sock.close()
+        thread.join(timeout=15)
+        head, _, body = data.partition(b"\r\n\r\n")
+        ends, _ = _wait_records(session, "stream-end", timeout=5)
+        final = ends[0]
+        assert final["terminal_reason"] == "source-ended"
+        assert final["headers_accepted"] == len(head) + len(b"\r\n\r\n")
+        assert final["audio_accepted"] == len(body), (
+            f"accepted {final['audio_accepted']} but {len(body)} arrived"
+        )
+        assert final["audio_accepted"] > 16384 + 3 * probe.Pacer(16000).slice_bytes
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        upstream.stop()
+        session.close()
+
+
+def test_a_reset_after_the_s9_header_write_counts_headers_only(probe, tmp_path, fake_upstream):
+    """S9 writes the header separately; a failure there is not audio."""
+    source = _warm_source(probe, fake_upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    case = server.cases["/soma-body-delay.mp3"]
+    headers = server._headers_for(case, "HTTP/1.0")
+    try:
+        server._serve_case(
+            _ScriptedSocket(len(headers) + 7, ConnectionResetError(104, "reset")),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        ends, _ = _wait_records(session, "stream-end", timeout=5)
+        final = ends[0]
+        # The header write completed; the audio write failed after 7 bytes.
+        assert final["headers_accepted"] == len(headers)
+        assert final["audio_accepted"] == 7
+        assert final["terminal_reason"] == "connection-reset"
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_shutdown_after_several_body_writes_keeps_the_totals(probe, tmp_path):
+    upstream = _FakeUpstream(mp3_stream(400))
+    upstream.start()
+    source = _warm_source(probe, upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+    thread.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/soma.mp3"))
+        sock.settimeout(3)
+        data = b""
+        slice_bytes = probe.Pacer(16000).slice_bytes
+        while len(data.partition(b"\r\n\r\n")[2]) < 16384 + 2 * slice_bytes:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        server.stop()
+        listener.close()
+        assert server.wait_idle(5.0) == []
+        with __import__("contextlib").suppress(OSError):
+            sock.close()
+        ends, _ = _wait_records(session, "stream-end", timeout=5)
+        final = ends[0]
+        assert final["terminal_reason"] == "server-stopping"
+        assert final["headers_accepted"] > 0
+        assert final["audio_accepted"] >= 16384 + 2 * slice_bytes
+        assert final["bytes_accepted"] == final["headers_accepted"] + final["audio_accepted"]
+    finally:
+        source.stop()
+        upstream.stop()
+        session.close()
+
+
+def test_the_archived_jsonl_and_summary_agree_with_the_terminal_record(
+    probe, tmp_path, fake_upstream
+):
+    source = _warm_source(probe, fake_upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+    thread.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/soma.mp3"))
+        sock.settimeout(3)
+        while True:
+            try:
+                if not sock.recv(65536):
+                    break
+            except socket.timeout:
+                break
+        sock.close()
+        thread.join(timeout=10)
+        ends, _ = _wait_records(session, "stream-end", timeout=5)
+        final = ends[0]
+        summary = probe._write_summary(session, list(server.cases.values()), server.sources)
+        archive = session.archive([summary, session.directory / "results.txt"])
+        with __import__("tarfile").open(archive) as tar:
+            handle = tar.extractfile("attempts.jsonl")
+            assert handle is not None
+            archived = [__import__("json").loads(line) for line in handle.read().splitlines()]
+        terminal = [r for r in archived if r.get("event") == "stream-end"]
+        assert len(terminal) == 1
+        assert terminal[0]["audio_accepted"] == final["audio_accepted"]
+        assert terminal[0]["bytes_accepted"] == final["bytes_accepted"]
+        assert '"S1": 1' in summary.read_text()
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        session.close()
+
+
+# ------------------------------------------------------------- pacing policy
+def test_the_pacer_schedules_slices_from_the_post_burst_clock(probe):
+    clock = [0.0]
+    pacer = probe.Pacer(16000, now=lambda: clock[0])
+    pacer.begin()
+    assert pacer.slice_bytes == 3200
+    assert pacer.deadline(pacer.slice_bytes) == __import__("pytest").approx(0.2)
+    pacer.charge(pacer.slice_bytes)
+    assert pacer.deadline(pacer.slice_bytes) == __import__("pytest").approx(0.4)
+    # The burst is not charged: at 192 kbit/s the slice is 4800 bytes and the
+    # first deadline is still one slice interval.
+    fast = probe.Pacer(24000, now=lambda: clock[0])  # 192 kbit/s in bytes
+    fast.begin()
+    assert fast.slice_bytes == 4800  # 200 ms at 192 kbit/s
+    assert fast.deadline(fast.slice_bytes) == __import__("pytest").approx(0.2)
+
+
+def test_the_pacer_rebases_instead_of_catching_up(probe):
+    clock = [0.0]
+    pacer = probe.Pacer(16000, now=lambda: clock[0])
+    pacer.begin()
+    clock[0] = 5.0  # a long stall, far beyond one slice
+    pacer.wait(pacer.slice_bytes, threading.Event())
+    assert pacer.rebases == 1
+    assert pacer.deadline(pacer.slice_bytes) - clock[0] == __import__("pytest").approx(0.2)
+
+
+def test_the_first_body_slice_follows_quickly_after_the_burst(probe, tmp_path):
+    """The burst must not delay the next slice by its own duration."""
+    upstream = _FakeUpstream(mp3_stream(400))
+    upstream.start()
+    source = _warm_source(probe, upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+    thread.start()
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/soma.mp3"))
+        sock.settimeout(3)
+        data = b""
+        while len(data.partition(b"\r\n\r\n")[2]) < 16384:
+            data += sock.recv(65536)
+        burst_done = time.monotonic()
+        while len(data.partition(b"\r\n\r\n")[2]) < 16384 + 3200:
+            data += sock.recv(65536)
+        first_slice = time.monotonic() - burst_done
+        sock.close()
+        # One 200 ms slice, not the burst's 1.024 s, with generous slack.
+        assert first_slice < 0.9, f"first post-burst slice took {first_slice:.2f}s"
+        ends, _ = _wait_records(session, "stream-end", timeout=10)
+        assert ends[0]["delivery_slice_bytes"] == 3200
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        upstream.stop()
+        session.close()
+
+
+class _ScriptedCursor:
+    """A cursor stand-in that injects one overrun between valid reads."""
+
+    def __init__(self, chunks, overrun_after: int) -> None:
+        self._chunks = list(chunks)
+        self._overrun_after = overrun_after
+        self._reads = 0
+        self.overruns = 0
+        self.starved_seconds = 0.0
+
+    def read(self, limit: int, timeout: float):
+        if not self._chunks:
+            return None
+        self._reads += 1
+        if self._reads == self._overrun_after + 1:
+            self.overruns += 1
+        return self._chunks.pop(0)
+
+
+def test_one_overrun_realigns_once_and_does_not_keep_discarding(probe, tmp_path, fake_upstream):
+    source = _warm_source(probe, fake_upstream.start())
+    server, session = _bare_server(probe, tmp_path, source)
+    case = server.cases["/soma.mp3"]
+    good = mp3_frame(b"\x11" * 100)
+    # A broken first chunk (mid-frame garbage) after the overrun, then valid
+    # frames that must survive.
+    chunks = [b"\x00" * 100 + good, good, good, good]
+    # The overrun is known on the read that skipped, so it is set before that
+    # chunk is returned - which is how the real cursor reports it.
+    cursor = _ScriptedCursor(chunks, overrun_after=0)
+    totals = probe.ByteTotals()
+    record = {}
+    try:
+        reason = server._stream_body(
+            _ScriptedSocket(10**9),
+            case,
+            cursor,
+            burst=b"",
+            rate_bps=16000,
+            record=record,
+            totals=totals,
+            header_bytes=0,
+        )
+        assert reason == "source-ended"
+        assert record["discontinuities"] == 1, record
+        assert record["skipped_bytes"] == 100
+        # Four good frames: the realigned remainder of the first chunk, then
+        # three untouched ones. Nothing after the single skip is discarded.
+        assert totals.audio_accepted == 4 * len(good)
+        assert record["audio_delivered"] == 4 * len(good)
     finally:
         source.stop()
         session.close()

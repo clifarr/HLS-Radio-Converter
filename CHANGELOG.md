@@ -79,10 +79,23 @@ a change.
   sends the headers immediately and delays only the audio, so time-to-response
   and header-to-first-audio can be told apart. Both are optional follow-ups.
 - **Delivery is paced, not dumped.** After the immediate 16 KiB burst, every
-  controlled case is delivered at the source's measured CBR rate, so a 256 KiB
-  prebuffer cannot arrive as an uncontrolled second burst. Overruns re-align to
-  a frame boundary and record the discontinuity. The policy, rate, rate source
-  and actual burst size are in the bundle.
+  controlled case is delivered at the source's measured CBR rate in 200 ms
+  slices, so a 256 KiB prebuffer cannot arrive as an uncontrolled second burst.
+  The pacing clock starts when the burst completes and counts only post-burst
+  audio: charging the burst to it delayed the first slice by a full second and
+  drained the radio's buffer, which is the failure the probe exists to observe.
+  A schedule more than a second behind is rebased rather than caught up at LAN
+  speed. Overruns are detected from the *change* in the counter, re-align once
+  to a frame boundary (carrying split headers across reads) and record the
+  discontinuity instead of discarding later valid audio.
+- **Accepted bytes are counted once, by one authority.** Completed body writes
+  after the burst were not added to the terminal total, so a long clean stream
+  could report only its burst. `ByteTotals` now receives the initial write,
+  every body write and the partial count carried by a failure, classifying the
+  accepted prefix of a combined write as headers first and every later write as
+  audio. The bundle records `headers_accepted`, `audio_accepted` and
+  `bytes_accepted`, all as accepted by the local socket - not acknowledged,
+  decoded or played.
 - **Per-listener diagnostics.** Incoming attempts log the method, peer, HTTP
   version, route, metadata request, selected wire profile, time to headers,
   time to first audio and the close reason. Rejections are rate-limited per
