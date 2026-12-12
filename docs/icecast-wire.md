@@ -206,6 +206,36 @@ observed shape. Sample rate is therefore a live hypothesis and is *not*
 addressed by this build: changing it is out of scope for the header experiment,
 and `sample_rate` in the config is the existing way to test it.
 
+## Isolating the HTTP layer from the audio
+
+`scripts/relay-probe.py` answers one question: is the remaining failure in our
+HTTP response or in the audio we produce? It serves a known-working station's
+bytes unchanged, behind exactly the header block the converter sends.
+
+```bash
+python3 scripts/relay-probe.py --port 8124
+# relay-probe on http://0.0.0.0:8124/stream.mp3 -> http://ice2.somafm.com/groovesalad-128-mp3
+```
+
+It accepts any path, so the same response is available at two URLs. Point the
+radio at both, then at the converter:
+
+| URL | What it isolates |
+|---|---|
+| `http://<pi>:8124/stream.mp3` | our headers + known-good 44.1 kHz audio, path with an extension |
+| `http://<pi>:8124/stream` | identical response, path without an extension |
+| the converter URL | our headers + our transcode |
+
+- If `stream.mp3` plays and `stream` does not, the firmware cares about the
+  request path's extension - a URL-shape workaround, not a wire-protocol one.
+- If both relay URLs play and the converter does not, the HTTP layer is fine
+  and the problem is the audio the converter produces.
+- If neither plays, the HTTP layer still differs from the working reference and
+  the relay's log shows which firmware client connected.
+
+The relay is a diagnostic, not a feature: it proxies somebody else's stream and
+must not be installed as part of the service.
+
 ## Diagnostics
 
 Every stream attempt now logs a small, bounded set of lines:
