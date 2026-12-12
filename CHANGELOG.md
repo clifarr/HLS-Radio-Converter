@@ -3,6 +3,96 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] - experimental tester build `2.4.5.dev3+pr.icecast`
+
+**Not a release.** This entry describes the listener wire-compatibility test
+build for [issue #3](https://github.com/clifarr/HLS-Radio-Converter/issues/3).
+Before a merge or release, the maintainer replaces the experimental PEP 440
+version (`2.4.5.dev3+pr.icecast`) with the intended normal version and moves
+this entry under that version.
+
+The live audio response now matches the observable HTTP behaviour of a stock
+Icecast 2.4.4 listener mount instead of Uvicorn's HTTP/1.1 chunked response.
+There is no confirmed Pure Elan Connect+ defect and no hardware test has been
+performed by the project; issue #3 remains open until a reporter demonstrates
+a change.
+
+### Added
+
+- **The full station header set, behind two independent A/B switches.**
+  `icy_extended_headers` (default on) adds `icy-url`, `icy-genre` and
+  `icy-pub`; `icy_legacy_format` (default on) writes the `icy-*` fields with no
+  space after the colon, as a stock Icecast does. Together they are profile D;
+  A/B/C isolate the two changes for a tester bisecting a playback failure. The
+  startup log and each listener's `headers ready` line name the active profile.
+- **`icy_url` and `icy_genre` settings.** `icy-url` defaults to the project
+  URL - converter information, never a claimed station website - and accepts
+  only a safe absolute `http(s)://` URL: no credentials, query, fragment,
+  whitespace or control characters. `icy-genre` defaults to the neutral
+  `Various`.
+- **A bounded `ua=` field** in the subscription log, because the two firmware
+  User-Agents observed in the field (`FSL IR2.11`, `FSL IR/0.1`) are what
+  distinguish the radio's two HTTP clients.
+- **A conventional Icecast-style listener response.** Both URL shapes now send
+  `HTTP/1.0 200 OK` with `Connection: close`, no `Transfer-Encoding`, no
+  `Content-Length` and raw audio until the connection closes. The response is
+  selected per request, so `/health`, `/metrics`, the browser pages, `/docs` and
+  error responses keep ordinary HTTP/1.1 framing.
+- **Reference captures and a reproducible script.**
+  `scripts/capture-icecast-reference.py` records the raw status line, headers,
+  body prefix and close behaviour of a reference mount; the captured 2.4.4
+  values and the deliberate differences are documented in
+  [docs/icecast-wire.md](docs/icecast-wire.md).
+- **Per-listener diagnostics.** Incoming attempts log the method, peer, HTTP
+  version, route, metadata request, selected wire profile, time to headers,
+  time to first audio and the close reason. Rejections are rate-limited per
+  peer and reason. Targets are reduced to scheme/host/path, so query strings
+  and userinfo do not enter the journal through these lines.
+
+### Changed
+
+- **Live headers follow the reference block.** `Cache-Control` is exactly
+  `no-cache, no-store`, `Expires` is the conventional 1997 value, and a
+  truthful `Server: HLS-Radio-Converter/<version>` is sent. The converter-only
+  `Accept-Ranges: none` and placeholder `icy-url: /` are gone.
+- **`icy-br` describes the actual stream.** It is the configured rate for a
+  re-encode or the measured rate for a forwarded stream, and it is omitted
+  until one of those is known instead of claiming a transcode bitrate for a
+  passthrough stream.
+- **A fatal startup failure is reported before the status line.** A short,
+  bounded settle wait lets an invalid playlist or an unplayable source return
+  `503` instead of `200` followed by silence. The wait is not the codec wait and
+  does not change the startup burst.
+
+### Fixed
+
+- **A re-anchor no longer starts a reconnect loop on long-segment stations.**
+  Reported after a microwave test: once interference had forced a re-anchor,
+  the radio buffered, played and stopped over and over, and restarting the
+  channel did not clear it (only a power cycle did). Three causes, all measured
+  on the live service:
+  - The reserve dropped back to `preroll_seconds` once a wall-clock window
+    closed, although a listener served the start-up burst stays tens of seconds
+    behind the production edge for as long as it is connected. A rejoin logged
+    `reserve_pieces=18 primed=18` against a floor **475 KB (30 s)** behind the
+    edge, so ~20 s of audio vanished between two consecutive connections. The
+    reserve now keeps the burst's lag for good, and always holds at least two
+    segments of the station's `#EXT-X-TARGETDURATION`.
+  - The listener watchdog fired at 1.0 s of *release* gap on a station that
+    publishes every 10 s. The gaps that closed connections clustered at
+    **1.00-1.38 s** - jitter around a burst boundary. The effective threshold
+    is now at least half the station's cadence.
+  - The watchdog also fired with audio still queued (measured: gaps of 1.08 s,
+    1.46 s and 3.06 s with **18 pieces queued**). A listener with audio to play
+    is not starved, so the watchdog now requires an empty queue.
+- **No HTTP chunk framing reaches a radio.** The live body is connection-
+  delimited on the wire; internal queue pieces and paced writes are unchanged.
+- **`HEAD` cannot allocate a pipeline.** It returns `405` (Icecast 2.4.4 returns
+  `400`), as do other unsupported methods; both are documented as intentional.
+- **Metadata remains opt-in per request.** `icy-metaint` and the blocks appear
+  only when both the setting and `Icy-MetaData: 1` are present, with the
+  existing frame-aligned grid.
+
 ## [2.4.4] - 2026-11-13
 
 The self-repair could not fire on an installation that forwards the station's

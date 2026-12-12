@@ -30,6 +30,7 @@ import uvicorn
 from radioconv import ffmpeg as ffmpeg_mod
 from radioconv.api import create_app
 from radioconv.config import Settings
+from radioconv.wire_h11 import listener_wire_protocol
 
 pytest_plugins = ()
 
@@ -78,11 +79,13 @@ def has_ffmpeg() -> bool:
     return True
 
 
-def build_hls(directory: Path, codec: str, seconds: int = 8) -> Path:
+def build_hls(directory: Path, codec: str, seconds: int = 8, hls_time: int = 2) -> Path:
     """Create a VOD HLS playlist with ffmpeg and return its path.
 
     The source uses the shipped default bitrate so the tests see the same kind
-    of stream a real radio does.
+    of stream a real radio does. ``hls_time`` is the segment cadence: the
+    reserve and the listener watchdog both size themselves from it, so a test
+    about either has to be able to choose it.
     """
     directory.mkdir(parents=True, exist_ok=True)
     playlist = directory / "index.m3u8"
@@ -105,7 +108,7 @@ def build_hls(directory: Path, codec: str, seconds: int = 8) -> Path:
             "-f",
             "hls",
             "-hls_time",
-            "2",
+            str(hls_time),
             "-hls_list_size",
             "0",
             "-hls_segment_filename",
@@ -287,6 +290,10 @@ def serving(settings: Settings) -> Generator[str, None, None]:
             port=port,
             log_level="warning",
             loop="asyncio",
+            # The production launch path (`radioconv serve`), so a test that
+            # reaches a real socket sees the same wire profile a radio does.
+            http=listener_wire_protocol(),
+            server_header=False,
         )
     )
     thread = threading.Thread(target=server.run, daemon=True)
@@ -365,7 +372,13 @@ def live_server() -> Iterator[str]:
     app = create_app(settings)
 
     config = uvicorn.Config(
-        app, host="127.0.0.1", port=settings.port, log_level="warning", loop="asyncio"
+        app,
+        host="127.0.0.1",
+        port=settings.port,
+        log_level="warning",
+        loop="asyncio",
+        http=listener_wire_protocol(),
+        server_header=False,
     )
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)

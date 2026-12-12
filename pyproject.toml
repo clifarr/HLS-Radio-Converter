@@ -4,7 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hls-radio-converter"
-version = "2.4.4"
+# Experimental tester build, not a release. PEP 440: the `.dev3` segment sorts
+# below 2.4.5, and the local `+pr.icecast` identifies this pull-request build.
+# Before any merge/release the maintainer replaces this with the intended
+# normal version; the changelog entry is deliberately under "Unreleased".
+version = "2.4.5.dev3+pr.icecast"
 description = "Convert HLS (m3u8) internet radio streams into plain MP3/AAC HTTP streams for Frontier Silicon and similar radios."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -17,6 +21,11 @@ dependencies = [
     # Web layer
     "fastapi>=0.110",
     "uvicorn>=0.27",
+    # The listener-facing wire adapter subclasses h11's connection and uses its
+    # response writers directly, so h11 is a declared dependency rather than an
+    # accidental transitive one. The private writer API is stable across this
+    # range; see `radioconv/wire_h11.py` and tests/test_icecast_wire.py.
+    "h11>=0.14,<0.17",
     # The two browser pages. Kept as templates rather than HTML-in-Python (see
     # src/radioconv/web.py); jinja2 is pure Python and markupsafe ships armv7l
     # wheels, so this costs the Raspberry Pi nothing to install.

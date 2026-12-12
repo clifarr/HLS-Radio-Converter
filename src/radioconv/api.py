@@ -59,7 +59,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from math import isfinite
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl, unquote
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import (
@@ -78,6 +78,13 @@ from . import metrics as metrics_mod
 from .config import Settings, SettingsStore
 from .monitor import ResourceMonitor
 from .session import CapacityError, SessionManager, StreamSession
+from .wire import (
+    ICY_FORMAT_LEGACY,
+    ICY_FORMAT_STANDARD,
+    WIRE_ICY_FORMAT_SCOPE_KEY,
+    WIRE_PROFILE_ICECAST,
+    WIRE_PROFILE_SCOPE_KEY,
+)
 
 log = logging.getLogger(__name__)
 
@@ -93,6 +100,200 @@ CONTROL_PARAMS = {"br", "bitrate", "codec", "output_codec", "name"}
 #: Longest ICY name we will accept. Radios have small displays and the header
 #: goes out on every response, so this is bounded deliberately.
 MAX_NAME_LENGTH = 120
+
+#: The conventional Icecast 2.4.4 value. It is not a real date: it is the
+#: standard "this response must never be cached" marker, copied from the
+#: reference server's own capture.
+ICECAST_EXPIRES = "Mon, 26 Jul 1997 05:00:00 GMT"
+
+#: Rejection diagnostics are deliberately rate-limited: a misconfigured radio
+#: can reconnect many times a second, and one line per attempt would fill the
+#: journal with the same sentence. The first rejection in a window is logged;
+#: the rest are counted and reported with the next one.
+_REJECTION_LOG_WINDOW = 60.0
+_REJECTION_LOG_MAX_KEYS = 512
+_rejection_log: Dict[Tuple[str, str], Tuple[float, int]] = {}
+
+
+def _header_safe(value: str) -> str:
+    """Make *value* legal in an HTTP/1.x header value.
+
+    CR and LF would end the header early (the classic response-splitting bug),
+    other C0 controls are illegal, and header values are Latin-1 on the wire.
+    Everything this project puts in a live header is ours or a bounded user
+    label, but this is the single choke point that keeps that true.
+    """
+    cleaned = value.replace("\r", " ").replace("\n", " ")
+    cleaned = cleaned.encode("latin-1", "replace").decode("latin-1")
+    return "".join(ch for ch in cleaned if ch == "\t" or ch >= " ")
+
+
+def _safe_user_agent(raw: str, limit: int = 48) -> str:
+    """A bounded, single-line User-Agent for the journal.
+
+    The two firmware signatures observed on the wire (``FSL IR2.11`` and
+    ``FSL IR/0.1``) are the reason this is logged at all: they tell a tester
+    which of the radio's HTTP clients produced a line. It is bounded and
+    stripped of control characters so a client cannot forge journal lines or
+    flood them, and it is never the whole header set.
+    """
+    cleaned = "".join(ch for ch in raw if ch >= " " and ch != "\x7f")
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return "-"
+    return cleaned[:limit]
+
+
+def _request_facts(request: Request) -> Tuple[str, str, str]:
+    """``(peer, method, http-version)`` without touching headers or URLs."""
+    client = request.client.host if request.client else "unknown"
+    return client, request.method, str(request.scope.get("http_version", "?"))
+
+
+def _redacted_target(primary_url: str, label: str) -> str:
+    """A station description safe to put in a log line.
+
+    The label is used when it is a name. A URL - whether it came from the
+    label or from the request - is reduced to scheme, host and path: query
+    strings are where signed tokens and station parameters live, and userinfo
+    is where credentials live. The full URL is still available to the pipeline;
+    it just does not belong in a journal a user may paste into an issue.
+    """
+    candidate = label or primary_url
+    if not candidate.startswith(("http://", "https://")):
+        return candidate[:MAX_NAME_LENGTH]
+    try:
+        parts = urlsplit(candidate)
+        host = parts.hostname or "?"
+        port = parts.port
+    except ValueError:
+        # urlsplit is lazy about the port and the IPv6 host; a malformed one
+        # must not turn a log line into a 500.
+        return "<unparseable-url>"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if port is not None:
+        host = f"{host}:{port}"
+    return f"{parts.scheme}://{host}{parts.path}"[:200]
+
+
+def _log_rejection(
+    request: Request,
+    reason: str,
+    *,
+    route: str,
+    status: int,
+    metadata: bool = False,
+) -> None:
+    """Log a refused stream attempt, suppressing a reconnect storm."""
+    client, method, http_version = _request_facts(request)
+    now = time.monotonic()
+    key = (client, reason)
+    last, suppressed = _rejection_log.get(key, (0.0, 0))
+    if last and now - last < _REJECTION_LOG_WINDOW:
+        _rejection_log[key] = (last, suppressed + 1)
+        return
+    _rejection_log[key] = (now, 0)
+    if len(_rejection_log) > _REJECTION_LOG_MAX_KEYS:
+        # Bounded on purpose: the key includes the peer, so a scan from many
+        # addresses must not grow this without limit.
+        _rejection_log.clear()
+        _rejection_log[key] = (now, 0)
+    log.info(
+        "stream attempt rejected: client=%s method=%s http=%s route=%s status=%d "
+        "reason=%s metadata=%s%s",
+        client,
+        method,
+        http_version,
+        route,
+        status,
+        reason,
+        "yes" if metadata else "no",
+        f" suppressed={suppressed}" if suppressed else "",
+    )
+
+
+def _profile_name(extended: bool, legacy_format: bool) -> str:
+    """The A/B profile letter for a pair of switches, for one log line.
+
+    A = dev1's wire, B = station headers only, C = formatting only, D = both.
+    Naming it in the log is what makes a tester's journal excerpt answer the
+    question the experiment is asking.
+    """
+    if extended and legacy_format:
+        return "D"
+    if extended:
+        return "B"
+    if legacy_format:
+        return "C"
+    return "A"
+
+
+def _icy_bitrate(settings: Settings, session: StreamSession) -> Optional[int]:
+    """The kbit/s figure to advertise as ``icy-br``, or ``None`` if unknown.
+
+    The number has to describe what the radio is actually receiving. A
+    re-encode is the configured encoder rate; a forwarded stream is the rate
+    measured from its own frames. Before either is known - the header is sent
+    before the first audio - omitting the header is honest, while repeating the
+    configured transcode bitrate on a forwarded stream is not.
+    """
+    stats = session.pipeline.stats
+    if stats.mode == "transcode":
+        return max(1, settings.bitrate // 1000)
+    measured = session.pipeline.output_bitrate
+    if measured and measured > 0:
+        return max(1, round(measured / 1000.0))
+    return None
+
+
+def _live_response_headers(
+    *,
+    media_type: str,
+    label: str,
+    bitrate: Optional[int],
+    metaint: Optional[int],
+    icy_url: Optional[str] = None,
+    icy_genre: Optional[str] = None,
+    icy_pub: Optional[int] = None,
+) -> List[Tuple[bytes, bytes]]:
+    """The header block of a successful live-audio response.
+
+    Built as raw byte pairs rather than through Starlette's ``MutableHeaders``
+    because that lower-cases names. Header names are case-insensitive, but the
+    reference capture has ``Content-Type``, ``Cache-Control`` and the rest in
+    their conventional spelling, and matching it costs nothing here.
+
+    Deliberately absent: ``Content-Length`` and ``Transfer-Encoding`` (the body
+    is connection-delimited) and ``Accept-Ranges`` (there is nothing to seek).
+
+    ``icy_url``, ``icy_genre`` and ``icy_pub`` are optional and supplied only by
+    the extended profile (``Settings.icy_extended_headers``). They are a
+    controlled experiment for firmware that may expect a conventional mount's
+    full header set; see ``docs/icecast-wire.md``. The ``icy_url`` there is
+    converter information, never a claimed station website.
+    """
+    headers: List[Tuple[bytes, bytes]] = [
+        (b"Server", f"HLS-Radio-Converter/{__version__}".encode("ascii")),
+        (b"Connection", b"Close"),
+        (b"Content-Type", _header_safe(media_type).encode("latin-1")),
+        (b"Cache-Control", b"no-cache, no-store"),
+        (b"Expires", ICECAST_EXPIRES.encode("ascii")),
+        (b"Pragma", b"no-cache"),
+        (b"icy-name", _header_safe(label or "HLS Radio")[:MAX_NAME_LENGTH].encode("latin-1")),
+        (b"icy-description", b"HLS Radio Converter"),
+    ]
+    if icy_url is not None:
+        headers.append((b"icy-url", _header_safe(icy_url).encode("latin-1")))
+    if icy_genre is not None:
+        headers.append((b"icy-genre", _header_safe(icy_genre).encode("latin-1")))
+    if icy_pub is not None:
+        headers.append((b"icy-pub", str(icy_pub).encode("ascii")))
+    if bitrate is not None:
+        headers.append((b"icy-br", str(bitrate).encode("ascii")))
+    if metaint is not None:
+        headers.append((b"icy-metaint", str(metaint).encode("ascii")))
+    return headers
 
 
 # --------------------------------------------------------------------- helpers
@@ -698,8 +899,11 @@ def create_app(
             "The readable equivalent of `/<percent-encoded-url>`. **Attaches this "
             "request to a live pipeline and streams audio until the client "
             "disconnects.**\n\n"
-            "The response is chunked, has no `Content-Length`, and carries ICY "
-            "headers (`icy-name`, `icy-br`) which radios display.\n\n"
+            "The response is a conventional Icecast-style listener stream: an "
+            "`HTTP/1.0 200 OK` status line, `Connection: close`, no "
+            "`Content-Length` and no `Transfer-Encoding`. The body is raw audio "
+            "until the connection closes, and it carries ICY headers "
+            "(`icy-name`, `icy-br`) which radios display.\n\n"
             "Optional overrides:\n\n"
             "* `br` / `bitrate` - output bitrate, e.g. `br=128k` or `br=128000`. "
             "Accepted range 8000-320000. It is the *encoder's* rate, so it reaches "
@@ -746,6 +950,7 @@ def create_app(
     ) -> Response:
         target = decode_target(url)
         if target is None:
+            _log_rejection(request, "invalid-url", route="query", status=400)
             raise HTTPException(status_code=400, detail="url must be an http(s) .m3u8 URL")
         overrides = parse_controls(request.query_params)
         return await _stream(
@@ -756,6 +961,7 @@ def create_app(
             manager=manager,
             overrides=overrides,
             label=parse_label(request.query_params, target),
+            route="query",
         )
 
     # ------------------------------------------------------------------ compat
@@ -764,6 +970,7 @@ def create_app(
         """The original ``/<url-encoded-url>`` interface."""
         target = decode_target(encoded_url, request.url.query)
         if target is None:
+            _log_rejection(request, "invalid-url", route="compat", status=400)
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -779,6 +986,7 @@ def create_app(
             manager=manager,
             overrides=overrides,
             label=parse_label(request.query_params, target),
+            route="compat",
         )
 
     return app
@@ -1209,7 +1417,14 @@ async def _insert_icy_metadata(
                 since = 0
 
 
-def stall_watchdog_due(lag: float, session: StreamSession, settings: Settings, now: float) -> bool:
+def stall_watchdog_due(
+    lag: float,
+    session: StreamSession,
+    settings: Settings,
+    now: float,
+    *,
+    queue_empty: bool = True,
+) -> bool:
     """Should this listener's connection be closed after *lag* seconds of silence?
 
     A Frontier-Silicon radio cannot recover from a gap in the audio it is fed.
@@ -1242,12 +1457,41 @@ def stall_watchdog_due(lag: float, session: StreamSession, settings: Settings, n
     not the subscriber, because that storm is a station-wide event: two
     connections dropping together must not each justify a third.
 
+    Two conditions make the threshold honest, and both were added after a
+    field regression where this watchdog turned one interference stall into a
+    permanent reconnect loop:
+
+    * **The station's cadence raises the floor.** A live station publishes one
+      segment per ``#EXT-X-TARGETDURATION``; between bursts there is nothing to
+      release, so the gap is legitimately as long as the cadence. On a
+      ten-second station the 1.0 s threshold sat far *below* that, and the
+      measured gaps that closed connections clustered at **1.00-1.38 s** -
+      ordinary scheduling jitter around a burst boundary, not a stall. The
+      effective threshold is therefore at least half the cadence, which leaves
+      the 1.0 s default in force for short-segment stations and gives a
+      ten-second station 5.0 s.
+
+    * **A listener with audio still queued is not starved.** ``lag`` measures
+      how long since a chunk was *released*, which is not the same thing: the
+      pacer deliberately holds chunks back to keep a radio at realtime, and the
+      radio is playing from its own buffer throughout. Measured on the real
+      service during the regression: gaps of 1.08 s, 1.46 s and 3.06 s were
+      all observed with **18 pieces still queued**. Closing there destroys a
+      buffer that was doing its job. Only an empty queue means the radio has
+      nothing left to play.
+
     Pure on purpose - the caller records the decision, so the arithmetic can be
     tested without a socket, a clock, or a radio.
     """
     if settings.stall_reconnect_seconds <= 0.0:
         return False
-    if lag < settings.stall_reconnect_seconds:
+    if not queue_empty:
+        return False
+    threshold = settings.stall_reconnect_seconds
+    cadence = session.pipeline.stats.target_duration
+    if cadence > 0:
+        threshold = max(threshold, cadence / 2.0)
+    if lag < threshold:
         return False
     previous = session.last_stall_reconnect
     if previous is None:
@@ -1367,11 +1611,18 @@ class _ListenerStream(StreamingResponse):
         *,
         write_timeout: float,
         on_abandoned: Callable[[], Awaitable[None]],
+        live_headers: Optional[List[Tuple[bytes, bytes]]] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(content, **kwargs)
         self._write_timeout = write_timeout
         self._on_abandoned = on_abandoned
+        if live_headers is not None:
+            # Starlette's ``init_headers`` lower-cases names; the live response
+            # has its own conventional block (see `_live_response_headers`).
+            # Assigning ``raw_headers`` after construction keeps that block
+            # byte-exact and leaves every other response on the normal path.
+            self.raw_headers = live_headers
 
     async def stream_response(self, send: Any) -> None:
         await send(
@@ -1428,13 +1679,28 @@ async def _stream(
     manager: SessionManager,
     overrides: Dict[str, Any],
     label: str = "",
+    route: str = "compat",
 ) -> Response:
     """Attach a radio to the session for ``primary_url`` and stream to it."""
+    started = time.monotonic()
+    client, method, http_version = _request_facts(request)
     if not primary_url.startswith(("http://", "https://")):
+        _log_rejection(request, "invalid-url", route=route, status=400)
         raise HTTPException(status_code=400, detail="only http(s) sources are supported")
+    # Icecast 2.4.4 answers HEAD with 400; this project answers 405 because it
+    # is the correct status for a resource that exists but has no HEAD
+    # representation. Starlette normally rejects HEAD before this endpoint, so
+    # this is a defensive guard: if a future route ever lets HEAD through, it
+    # still must not allocate a pipeline or a subscriber.
+    if method == "HEAD":
+        _log_rejection(request, "head-not-supported", route=route, status=405)
+        return PlainTextResponse(
+            "HEAD is not supported for live audio; use GET\n",
+            status_code=405,
+            headers={"Allow": "GET", "Cache-Control": "no-store"},
+        )
 
     session_settings = settings.model_copy(update=overrides) if overrides else settings
-    client = request.client.host if request.client else "unknown"
     user_agent = request.headers.get("user-agent", "")[:120]
     # Does this client want in-band metadata?
     #
@@ -1472,7 +1738,15 @@ async def _stream(
         )
     except CapacityError as exc:
         manager.note_rejection()
-        log.warning("refusing %s: %s", client, exc)
+        _log_rejection(request, "capacity", route=route, status=503, metadata=wants_metadata)
+        log.warning(
+            "refusing %s: %s (method=%s http=%s route=%s)",
+            client,
+            exc,
+            method,
+            http_version,
+            route,
+        )
         return PlainTextResponse(
             f"busy: {exc}\n",
             status_code=503,
@@ -1480,14 +1754,26 @@ async def _stream(
         )
 
     log.info(
-        "streaming to %s (%s) via session %s",
+        "listener %s subscribed: client=%s target=%s method=%s http=%s route=%s "
+        "metadata=%s wire=%s ua=%s",
+        subscriber.id,
         client,
-        label or primary_url,
-        session.id,
+        _redacted_target(primary_url, label),
+        method,
+        http_version,
+        route,
+        "yes" if wants_metadata else "no",
+        WIRE_PROFILE_ICECAST,
+        _safe_user_agent(user_agent),
         extra={"session": session.id},
     )
 
     settled_kind = await _settle_kind(session_settings, session)
+    # The codec wait is about the Content-Type; this one is about whether the
+    # response can honestly be 200 at all. A fatal startup failure (invalid
+    # playlist, unplayable source) is still reportable here; after the headers
+    # go out it is not.
+    await _settle_startup(session)
     if session.dead and not session.producing:
         # The pipeline refused the source before writing a byte, so this can
         # still be an HTTP error instead of ``200`` followed by nothing.
@@ -1501,7 +1787,17 @@ async def _stream(
         # `_settle_kind` waits (the effective codec is always ``auto`` there), so
         # the failure has already happened by now.
         detail = session.fatal_error or "this stream could not be started"
-        log.warning("refusing %s: %s", client, detail, extra={"session": session.id})
+        _log_rejection(request, "upstream-failed", route=route, status=503, metadata=wants_metadata)
+        log.warning(
+            "refusing %s: %s (method=%s http=%s route=%s after %.2fs)",
+            client,
+            detail,
+            method,
+            http_version,
+            route,
+            time.monotonic() - started,
+            extra={"session": session.id},
+        )
         # Not via the response generator, which will never run: unsubscribe here
         # or the phantom listener holds a capacity slot until the reaper notices.
         await manager.unsubscribe(session, subscriber)
@@ -1512,15 +1808,7 @@ async def _stream(
         )
 
     media_type = _media_type(session_settings, settled_kind)
-    headers = {
-        "Cache-Control": "no-store, no-cache, must-revalidate",
-        "Pragma": "no-cache",
-        "icy-name": (label or "HLS Radio")[:120],
-        "icy-description": "HLS Radio Converter",
-        "icy-br": str(session_settings.bitrate // 1000),
-        "icy-url": "/",
-        "Accept-Ranges": "none",
-    }
+    metaint: Optional[int] = None
     if session_settings.icy_song_metadata and wants_metadata:
         # The body interleaves metadata blocks on this grid (see
         # `_insert_icy_metadata`); clients only look for them if declared here,
@@ -1533,7 +1821,42 @@ async def _stream(
         # "garbled title and glitching audio, forever".  The header and the
         # body must agree, so both use this one value.
         metaint = icy_metaint_for_frame(session.frame_size)
-        headers["icy-metaint"] = str(metaint)
+    # The two independent A/B switches, read per response so a saved-settings
+    # change applies to the next listener without a restart. `icy_url` and
+    # `icy_genre` are only consulted when the extended set is on.
+    extended = session_settings.icy_extended_headers
+    legacy_format = session_settings.icy_legacy_format
+    headers = _live_response_headers(
+        media_type=media_type,
+        label=label,
+        bitrate=_icy_bitrate(session_settings, session),
+        metaint=metaint,
+        icy_url=session_settings.icy_url if extended else None,
+        icy_genre=session_settings.icy_genre if extended else None,
+        icy_pub=0 if extended else None,
+    )
+    # The markers live in the ASGI scope, not in headers: the protocol adapter
+    # in `radioconv.wire_h11` reads them when it serializes this response and
+    # switches to the HTTP/1.0 connection-close profile (and, separately, to
+    # the no-space ICY formatting). They can never reach a client, and an
+    # unmarked response (health, settings, errors) is untouched.
+    request.scope[WIRE_PROFILE_SCOPE_KEY] = WIRE_PROFILE_ICECAST
+    request.scope[WIRE_ICY_FORMAT_SCOPE_KEY] = (
+        ICY_FORMAT_LEGACY if legacy_format else ICY_FORMAT_STANDARD
+    )
+    log.info(
+        "listener %s headers ready in %.2fs (wire=%s, content-type=%s, "
+        "profile=%s, extended=%s, legacy-format=%s%s)",
+        subscriber.id,
+        time.monotonic() - started,
+        WIRE_PROFILE_ICECAST,
+        media_type,
+        _profile_name(extended, legacy_format),
+        "on" if extended else "off",
+        "on" if legacy_format else "off",
+        f", icy-metaint={metaint}" if metaint is not None else "",
+        extra={"session": session.id},
+    )
 
     async def body() -> AsyncGenerator[bytes, None]:
         idle_limit = max(20.0, session_settings.stall_timeout * 2)
@@ -1550,11 +1873,24 @@ async def _stream(
             lambda: _pace_rate(session_settings, session),
             initial_burst=session_settings.initial_burst_seconds,
         )
+        # Why this connection ended, for the one diagnostic line at the bottom.
+        #
+        # "client-disconnect" is the *default*, and it means only that this
+        # generator was cancelled without reaching one of the explicit returns
+        # below - the peer stopped reading, or the response was torn down
+        # around us. It is NOT proof of who sent the first FIN or RST: the
+        # server's own shutdown and a transport error look the same from here.
+        # The captures behind issue #3 show the radio sending RST after reading
+        # part of the stream, which is consistent with this label but was
+        # established from packets, not from this log line.
+        close_reason = "client-disconnect"
+        first_audio = True
         try:
             while True:
                 try:
                     item = await asyncio.wait_for(subscriber.queue.get(), timeout=idle_limit)
                 except asyncio.TimeoutError:
+                    close_reason = "upstream-stall"
                     log.warning(
                         "listener %s starved for %.0fs; closing the connection",
                         subscriber.id,
@@ -1563,6 +1899,7 @@ async def _stream(
                     )
                     return
                 if item is None:
+                    close_reason = "upstream-eof"
                     return
                 offset, chunk = item
                 # One *piece* of audio, but not necessarily one *write*: at a low
@@ -1571,7 +1908,14 @@ async def _stream(
                 # read for that second. See `write_slices`.
                 for piece in write_slices(chunk, _pace_rate(session_settings, session)):
                     lag = await pacer.wait(len(piece))
-                    if stall_watchdog_due(lag, session, session_settings, time.monotonic()):
+                    if stall_watchdog_due(
+                        lag,
+                        session,
+                        session_settings,
+                        time.monotonic(),
+                        queue_empty=subscriber.queue.empty(),
+                    ):
+                        close_reason = "stall-reconnect"
                         session.last_stall_reconnect = time.monotonic()
                         session.stall_reconnects += 1
                         # Service-wide as well as per-session: the per-session count
@@ -1595,6 +1939,17 @@ async def _stream(
                     # neither of those is "audio sent".
                     session.stats.bytes_sent += len(piece)
                     manager.throughput.add_out(len(piece))
+                    if first_audio:
+                        first_audio = False
+                        # One line per listener, not per buffer: this is the
+                        # number that separates "never reached us" from "we
+                        # started sending and the radio still did not play".
+                        log.info(
+                            "listener %s first audio in %.2fs",
+                            subscriber.id,
+                            time.monotonic() - started,
+                            extra={"session": session.id},
+                        )
                     yield piece
                 # Counted per *piece* rather than per write: the chunks figure
                 # describes the audio, so slicing it for the socket must not
@@ -1616,10 +1971,11 @@ async def _stream(
         finally:
             elapsed = time.time() - subscriber.connected_at
             log.info(
-                "listener %s done after %.0fs (%d KiB)",
+                "listener %s closed after %.1fs (%d KiB): %s",
                 subscriber.id,
                 elapsed,
                 subscriber.bytes_sent // 1024,
+                close_reason,
                 extra={"session": session.id},
             )
             await manager.unsubscribe(session, subscriber)
@@ -1627,6 +1983,7 @@ async def _stream(
     stream: AsyncGenerator[bytes, None] = body()
     if session_settings.icy_song_metadata and wants_metadata:
         # The same grid the header declared - see the comment there.
+        assert metaint is not None  # set by the same condition above
 
         def _count_metadata(size: int) -> None:
             # The counters describe the socket, and these are bytes the radio
@@ -1665,8 +2022,7 @@ async def _stream(
         stream,
         write_timeout=session_settings.listener_write_timeout,
         on_abandoned=_abandoned,
-        media_type=media_type,
-        headers=headers,
+        live_headers=headers,
         status_code=200,
     )
 
@@ -1701,6 +2057,28 @@ async def _probe_for_page(url: str, settings: Settings) -> Dict[str, Any]:
         }
     except Exception as exc:  # noqa: BLE001 - a page must render, whatever happened
         return {"url": url, "ok": False, "error_type": type(exc).__name__, "error": str(exc)}
+
+
+#: How long a listener waits for a brand-new pipeline to prove it can produce
+#: anything, before the response headers commit it to ``200``.
+#:
+#: This is not the codec wait (``_settle_kind``) and not the startup burst: it
+#: is the last moment at which a station that cannot be played at all - an
+#: invalid playlist, a source that needs an engine this install does not have -
+#: can still be reported as an HTTP error. After the status line is on the
+#: wire the only honest outcomes are a stream or a closed connection. The wait
+#: is deliberately short: a slow but working station must not lose its radio to
+#: a header timeout, and the normal first segment arrives well inside it.
+STARTUP_SETTLE_SECONDS = 1.0
+
+
+async def _settle_startup(session: StreamSession, timeout: float = STARTUP_SETTLE_SECONDS) -> None:
+    """Wait briefly for the pipeline to produce audio or fail fatally."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if session.dead or session.producing:
+            return
+        await asyncio.sleep(0.02)
 
 
 async def _settle_kind(

@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
+from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter, field_validator, model_validator
 from pydantic.fields import FieldInfo
@@ -896,6 +897,53 @@ class Settings(BaseSettings):
             raise ValueError("handoff_overlap_seconds must be between 0 and 10")
         return v
 
+    @field_validator("icy_url")
+    @classmethod
+    def _check_icy_url(cls, v: str) -> str:
+        """A homepage we are willing to put in a response header.
+
+        ``icy-url`` is a public, unauthenticated field: anything with
+        credentials, a query string or a fragment is either a leak or a
+        mistake, and a relative URL is meaningless to a radio. Control
+        characters would be header injection, so they are rejected rather than
+        stripped - a configuration error should be reported, not silently
+        rewritten into something different.
+        """
+        value = v.strip()
+        if not value:
+            raise ValueError("icy_url must not be empty; use the project URL to disable it")
+        if len(value) > 200:
+            raise ValueError("icy_url must be at most 200 characters")
+        if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in value):
+            raise ValueError("icy_url must not contain spaces or control characters")
+        parts = urlsplit(value)
+        if parts.scheme not in ("http", "https"):
+            raise ValueError("icy_url must be an absolute http:// or https:// URL")
+        if not parts.hostname:
+            raise ValueError("icy_url must name a host")
+        if parts.username or parts.password:
+            raise ValueError("icy_url must not contain credentials")
+        if parts.query or parts.fragment:
+            raise ValueError("icy_url must not contain a query string or fragment")
+        try:
+            _ = parts.port
+        except ValueError as exc:
+            raise ValueError(f"icy_url has an invalid port: {exc}") from exc
+        return value
+
+    @field_validator("icy_genre")
+    @classmethod
+    def _check_icy_genre(cls, v: str) -> str:
+        """A short single-line label, safe to put on the wire."""
+        value = v.strip()
+        if not value:
+            raise ValueError("icy_genre must not be empty")
+        if len(value) > 60:
+            raise ValueError("icy_genre must be at most 60 characters")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError("icy_genre must not contain control characters")
+        return value
+
     @field_validator("stall_reconnect_seconds")
     @classmethod
     def _check_stall_reconnect(cls, v: float) -> float:
@@ -1062,6 +1110,40 @@ class Settings(BaseSettings):
     #: Force the ``Content-Type`` sent to radios (some firmware is picky and
     #: wants e.g. ``audio/mpeg3`` or ``audio/aacp``).
     mime_override: Optional[str] = None
+
+    # ------------------------------------------------------ ICY station headers
+    #: Send the full set of station headers a conventional Icecast mount sends:
+    #: ``icy-url``, ``icy-genre`` and ``icy-pub`` in addition to the fields this
+    #: service has always sent. Part of the controlled A/B for the Pure Elan
+    #: Connect+ report - see ``docs/icecast-wire.md``.
+    #:
+    #: Off is the dev1 wire baseline: it omits exactly the three added fields and
+    #: changes nothing else. The pre-existing fields (``icy-name``,
+    #: ``icy-description``, ``icy-br``, ``icy-metaint``) are sent either way.
+    icy_extended_headers: bool = True
+
+    #: Write the ``icy-*`` fields with no space after the colon
+    #: (``icy-name:Radio 4``), which is how a stock Icecast serialises them.
+    #:
+    #: Legal HTTP either way, but a simplistic embedded header parser can be
+    #: sensitive to the space, so this is an independent A/B switch rather than
+    #: a cosmetic change. Off uses h11's ordinary writer.
+    icy_legacy_format: bool = True
+
+    #: What ``icy-url`` advertises when ``icy_extended_headers`` is on.
+    #:
+    #: A conventional Icecast mount sends the station's homepage here. This
+    #: service has no station homepage and must not invent one or derive one
+    #: from a source URL (which can carry credentials or signed parameters), so
+    #: the default points at the project itself - documented as converter
+    #: information, not as a claimed station website. Set it to a plain
+    #: ``http://`` URL to test firmware that is unhappy with ``https://``.
+    icy_url: str = "https://github.com/clifarr/HLS-Radio-Converter"
+
+    #: What ``icy-genre`` advertises. ``Various`` is deliberately neutral: the
+    #: converter has no idea what genre a station plays, and inferring one from
+    #: its name would be a guess presented as fact.
+    icy_genre: str = "Various"
 
     @property
     def cors_list(self) -> list:
