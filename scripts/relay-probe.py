@@ -426,6 +426,16 @@ class Source:
     def wait_ready(self, timeout: float) -> bool:
         return self.ready.wait(timeout)
 
+    @property
+    def usable(self) -> bool:
+        """Warmed *and* validated - the only state in which its cases can be tried.
+
+        ``ready`` is also set when the producer gives up, so that waiters wake;
+        it says "the decision is made", not "there is audio". An error page
+        served as ``audio/mpeg`` fails validation the same way.
+        """
+        return self.ready.is_set() and self.error is None
+
     def stop(self) -> None:
         self._stop.set()
         with self._cond:
@@ -545,7 +555,7 @@ class Source:
         return {
             "name": self.name,
             "url": redact_url(self.url),
-            "ready": self.ready.is_set() and self.error is None,
+            "ready": self.usable,
             "error": self.error,
             "format": self.format,
             "bytes_in": self.bytes_in,
@@ -1118,11 +1128,13 @@ class ProbeServer:
         lines = [
             "relay-probe - local diagnostic relay. Not part of the converter.",
             "",
-            "case  path                   source  headers      note",
+            "case  path                   source  ready  headers      note",
         ]
         for case in self.cases.values():
+            source = self.sources.get(case.source_name)
+            ready = "yes" if source is not None and source.usable else "NO"
             lines.append(
-                f"{case.case_id:<5} {case.path:<22} {case.source_name:<7} "
+                f"{case.case_id:<5} {case.path:<22} {case.source_name:<7} {ready:<6} "
                 f"{case.profile:<12} {case.note}"
             )
         body = "\n".join(lines) + "\n"
@@ -1202,6 +1214,21 @@ def generate_tone(directory: pathlib.Path, seconds: int = 120) -> Optional[pathl
 
 
 # ----------------------------------------------------------------------- CLI
+def advertisable(cases: Dict[str, Case], sources: Dict[str, Source]) -> List[Case]:
+    """The cases worth printing: their source warmed *and* validated.
+
+    A case whose source failed is still served, so a stale URL answers ``503``
+    with a reason instead of ``404``, but it is not advertised - a reporter
+    should never be invited to test something that cannot work, because the
+    failure would be recorded as if the radio had rejected it.
+    """
+    return [
+        case
+        for case in cases.values()
+        if sources.get(case.source_name) is not None and sources[case.source_name].usable
+    ]
+
+
 def detect_addresses() -> List[str]:
     """Best-effort LAN addresses, so the printed URLs are usable."""
     found: List[str] = []
@@ -1327,7 +1354,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             session.record({"event": "source", **source.summary()})
 
-        ready_cases = [case for case in cases.values() if sources.get(case.source_name) is not None]
+        ready_cases = advertisable(cases, sources)
         if not ready_cases:
             session.log("no usable cases: check the upstream and converter URLs")
             session.close()

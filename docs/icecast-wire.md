@@ -285,9 +285,12 @@ then prints the URLs to type into the radio:
 
 S5 and S6 use `--converter-url`, which defaults to the URL from the issue. If
 that URL answers anything other than a 200 carrying MP3 frames, the two cases
-are dropped and reported as *infrastructure*, not as a radio failure - a relay
-that serves `200` with no audio behind it would produce exactly the bug this
-project is trying to find.
+are not advertised - they are still served, so a stale URL answers `503 source
+not ready` rather than `404`, but the startup list and `/status` mark the
+source `NO`. The session records the reason as *infrastructure*, never as a
+radio failure: a relay that offers `200` with no audio behind it, or invites a
+test it cannot serve, would produce exactly the bug this project is trying to
+find.
 
 ### Reading the result
 

@@ -591,6 +591,12 @@ def test_an_unready_source_answers_503(probe, tmp_path):
         thread.join(timeout=5)
         assert response.startswith(b"HTTP/1.1 503"), response[:40]
         assert b"Retry-After" in response
+        # ...and it is not advertised: "ready" also fires when a producer gives
+        # up, so a caller that only checked the event would invite a test that
+        # cannot work and then read its failure as a radio result.
+        assert dead.usable is False
+        assert dead.summary()["ready"] is False
+        assert probe.advertisable(server.cases, {"dead": dead}) == []
         records = [
             __import__("json").loads(line) for line in session.jsonl.read_text().splitlines()
         ]
