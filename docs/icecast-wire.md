@@ -200,41 +200,85 @@ exchanges. Reassembled here:
 - The audio it received decodes cleanly as **MP3 48 kHz stereo 128 kbit/s**.
 
 That last point is not a header problem. The working control is **44.1 kHz**
-MP3. A decoder that only handles 44.1 kHz would accept the headers, consume
-about a second of audio, fail to lock, and reset the connection - which is the
-observed shape. Sample rate is therefore a live hypothesis and is *not*
-addressed by this build: changing it is out of scope for the header experiment,
-and `sample_rate` in the config is the existing way to test it.
+MP3, so a decoder that only handled 44.1 kHz would accept the headers, consume
+about a second of audio, fail to lock and reset the connection - which is the
+observed shape.
+
+**Tested and ruled out (2026-12-12).** The reporter set `sample_rate = 44100`
+(the 48 kHz source transcoded to 44.1 kHz at 128 kbit/s, verified locally) and
+the radio still rejected the stream with the same pcap shape, under all four
+ICY header profiles. Sample rate alone is therefore not the explanation; the
+probe's S5/S7 cases exist to separate "our audio" from "our headers" without
+guessing again.
 
 ## Isolating the HTTP layer from the audio
 
-`scripts/relay-probe.py` answers one question: is the remaining failure in our
-HTTP response or in the audio we produce? It serves a known-working station's
-bytes unchanged, behind exactly the header block the converter sends.
+Everything above was inferred from captures. `scripts/relay-probe.py` turns the
+guesswork into a controlled comparison: it serves several variants of the same
+stream at fixed paths, differing in exactly one property, so a radio that plays
+some and rejects others names the cause itself.
 
 ```bash
+# on the Pi, from a checkout of this branch - no install, no dependencies
 python3 scripts/relay-probe.py --port 8124
-# relay-probe on http://0.0.0.0:8124/stream.mp3 -> http://ice2.somafm.com/groovesalad-128-mp3
 ```
 
-It accepts any path, so the same response is available at two URLs. Point the
-radio at both, then at the converter:
+It warms one upstream connection (the reporter's working SomaFM control) and
+one converter connection, validates that both really carry MP3 frames, and only
+then prints the URLs to type into the radio:
 
-| URL | What it isolates |
-|---|---|
-| `http://<pi>:8124/stream.mp3` | our headers + known-good 44.1 kHz audio, path with an extension |
-| `http://<pi>:8124/stream` | identical response, path without an extension |
-| the converter URL | our headers + our transcode |
+```text
+  S1  http://192.168.1.82:8124/soma.mp3
+  S2  http://192.168.1.82:8124/converter.mp3
+  S3  http://192.168.1.82:8124/soma
+  S4  http://192.168.1.82:8124/converter11.mp3
+  S5  http://192.168.1.82:8124/bbc.mp3
+  S6  http://192.168.1.82:8124/bbc-converter.mp3
+  S7  http://192.168.1.82:8124/tone.mp3
+  S8  http://192.168.1.82:8124/soma-delay.mp3
+```
 
-- If `stream.mp3` plays and `stream` does not, the firmware cares about the
-  request path's extension - a URL-shape workaround, not a wire-protocol one.
-- If both relay URLs play and the converter does not, the HTTP layer is fine
-  and the problem is the audio the converter produces.
-- If neither plays, the HTTP layer still differs from the working reference and
-  the relay's log shows which firmware client connected.
+| Case | Path | Audio | Headers | Question it answers |
+|---|---|---|---|---|
+| S1 | `/soma.mp3` | SomaFM, unchanged | upstream's own | does a local relay of the known-good station play at all? |
+| S2 | `/converter.mp3` | SomaFM, unchanged | ours (profile D) | do our headers alone break a working stream? |
+| S3 | `/soma` | SomaFM, unchanged | upstream's own | does the `.mp3` suffix in the URL matter? |
+| S4 | `/converter11.mp3` | SomaFM, unchanged | ours, `HTTP/1.1` status line | does the status-line version matter? |
+| S5 | `/bbc.mp3` | converter's, unchanged | SomaFM-style | does converter *audio* play behind known-good headers? |
+| S6 | `/bbc-converter.mp3` | converter's, unchanged | ours (profile D) | converter audio behind our headers |
+| S7 | `/tone.mp3` | locally generated MP3 | SomaFM-style | does an independent clean MP3 play? |
+| S8 | `/soma-delay.mp3` | SomaFM, unchanged | upstream's own | does 250 ms of extra startup latency matter? |
 
-The relay is a diagnostic, not a feature: it proxies somebody else's stream and
-must not be installed as part of the service.
+S5 and S6 use `--converter-url`, which defaults to the URL from the issue. If
+that URL answers anything other than a 200 carrying MP3 frames, the two cases
+are dropped and reported as *infrastructure*, not as a radio failure - a relay
+that serves `200` with no audio behind it would produce exactly the bug this
+project is trying to find.
+
+### Reading the result
+
+| Played | Rejected | Conclusion |
+|---|---|---|
+| S1 | S2 | the header block is the difference; compare S2 with S4 |
+| S1 | S3 | the firmware cares about the path extension - a URL-shape workaround, not a wire fix |
+| S1 | S4 | the HTTP/1.1 status line is the difference |
+| S1, S3, S4 | S2 | our headers, not the status line and not the URL |
+| S1 | S5 | the audio itself is rejected even behind working headers - headers cannot fix it |
+| S1 | S7 | suspect the probe or the radio, not the converter: S7 shares no bytes with us |
+| S1 | S8 | startup latency matters; the converter would need a longer pre-roll |
+| none of S1/S3/S7 | - | the probe is not reaching the radio: wrong IP, port blocked, or the radio is not sending a request at all |
+| S5 | S6 | our headers break audio that otherwise plays |
+| S1 | the converter URL | reproduce S5/S6 and attach the bundle |
+
+Every attempt is written to a JSONL file next to a console log: request line
+and headers (redacted), peer address, the exact response header block, time to
+first byte, the validated audio format, bytes sent and the close reason. Ctrl+C
+writes a summary, a reporter questionnaire and a `.tar.gz` of the whole session,
+which is the only artefact needed to diagnose a case remotely.
+
+The probe is a diagnostic, not a feature. It proxies somebody else's stream, it
+is unauthenticated, it has no rate limiting worth relying on, and it must not be
+installed as part of the service or exposed to the internet.
 
 ## Diagnostics
 

@@ -43,6 +43,20 @@ a change.
   body prefix and close behaviour of a reference mount; the captured 2.4.4
   values and the deliberate differences are documented in
   [docs/icecast-wire.md](docs/icecast-wire.md).
+- **`scripts/relay-probe.py` became a one-run comparison matrix.** The first
+  version served one header block over one station's bytes; the rewrite serves
+  eight fixed paths that differ in exactly one property - known-good audio
+  behind our headers, our audio behind known-good headers, the path with and
+  without `.mp3`, an `HTTP/1.1` status line, a locally generated MP3, and a
+  250 ms startup delay - so a radio that plays some and rejects others names
+  the cause itself. One warmed upstream connection feeds every case through a
+  bounded ring buffer, so a cold source answers `503` and is recorded as
+  infrastructure rather than as a radio incompatibility; the audio is validated
+  as real MP3 frames before any endpoint is advertised. Headers and the first
+  burst leave in a single write, and each attempt is recorded as JSONL with the
+  exact response header block, time to first byte, audio format and close
+  reason. Ctrl+C writes a summary, a reporter questionnaire and a `.tar.gz`
+  bundle.
 - **Per-listener diagnostics.** Incoming attempts log the method, peer, HTTP
   version, route, metadata request, selected wire profile, time to headers,
   time to first audio and the close reason. Rejections are rate-limited per
