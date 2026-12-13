@@ -117,6 +117,21 @@ a change.
   `503` instead of `200` followed by silence. The wait is not the codec wait and
   does not change the startup burst.
 
+### Added (diagnostics only)
+
+- **`scripts/relay-probe-round2.py`.** Round one proved the Pure plays every
+  raw-socket case while the real converter URL fails, so round two varies the
+  three things it could not isolate: the exact request target (path, query,
+  percent-encoding, length, the original URL and the v1 compatibility shape),
+  the startup delivery pattern (0-65,536 audio bytes, combined or split, 10-250
+  ms gaps, the measured production trace) and the real dev3 Uvicorn/h11 stack.
+  Every case shares one validated BBC ring buffer, the frozen profile-D header
+  block and a close-delimited HTTP/1.0 body. It writes one ordinary ZIP with
+  `manifest.json`, `cases.json`, `attempts.jsonl`, `summary.json`,
+  `results.json` and the optional bounded capture; a local results page records
+  what the reporter actually heard, because bytes accepted are not proof of
+  playback. See [docs/relay-probe-round2.md](docs/relay-probe-round2.md).
+
 ### Fixed
 
 - **A re-anchor no longer starts a reconnect loop on long-segment stations.**

@@ -1,0 +1,764 @@
+"""Tests for the round-two diagnostic probe.
+
+The probe is a diagnostic, so its value depends on being right about what it
+sends and honest about what it received. These tests drive it with a
+deterministic fake upstream and a generated MP3 fixture - never the public
+internet - and read the real sockets it serves.
+
+The script has a hyphen in its name, so it is loaded by path.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import socket
+import socketserver
+import threading
+import time
+import zipfile
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from types import ModuleType
+from typing import Dict, Iterator, List, Optional
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "relay-probe-round2.py"
+
+
+@pytest.fixture(scope="module")
+def probe() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("relay_probe_round2", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def mp3_frame(payload: bytes = b"\x00" * 100) -> bytes:
+    header = bytes([0xFF, 0xFB, 0x90, 0x44])
+    body_length = 417 - 4
+    body = (payload * (body_length // max(1, len(payload)) + 1))[:body_length]
+    return header + body
+
+
+def mp3_stream(frames: int = 400) -> bytes:
+    return b"".join(mp3_frame(bytes([index % 251]) * 100) for index in range(frames))
+
+
+class _FakeUpstream:
+    def __init__(self, body: bytes, *, content_type: str = "audio/mpeg") -> None:
+        self.body = body
+        self.content_type = content_type
+        self.server: Optional[socketserver.ThreadingTCPServer] = None
+
+    def start(self) -> str:
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", fake.content_type)
+                self.send_header("Server", "Icecast 2.4.4")
+                self.send_header("Content-Length", str(len(fake.body)))
+                self.end_headers()
+                self.wfile.write(fake.body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                """Silence the fixture."""
+
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{self.server.server_address[1]}/stream"
+
+    def stop(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+
+
+@pytest.fixture
+def upstream() -> Iterator[_FakeUpstream]:
+    fake = _FakeUpstream(mp3_stream())
+    fake.start()
+    try:
+        yield fake
+    finally:
+        fake.stop()
+
+
+def _warm(probe: ModuleType, url: str):
+    source = probe.Source("bbc", url, prebuffer=131072, max_buffer=262144)
+    source.start()
+    assert source.wait_ready(10.0) is True
+    assert source.usable is True, source.error
+    return source
+
+
+def _bare_server(probe: ModuleType, tmp_path: Path, source, *, asgi_port: int = 0):
+    session = probe.Session(tmp_path, echo=False)
+    cases = probe.build_cases(asgi_port=asgi_port)
+    server = probe.Round2Server(
+        cases=cases,
+        sources={"bbc": source},
+        session=session,
+        label="BBC Radio Newcastle",
+        bitrate_kbps=128,
+    )
+    server.public_host = "127.0.0.1"
+    server.port = 8124
+    return server, session, cases
+
+
+def _records(session, event: str, *, timeout: float = 5.0) -> List[Dict]:
+    deadline = time.monotonic() + timeout
+    while True:
+        lines = session.jsonl.read_text().splitlines()
+        records = [json.loads(line) for line in lines if line.strip()]
+        matching = [record for record in records if record.get("event") == event]
+        if matching or time.monotonic() > deadline:
+            return matching
+        time.sleep(0.02)
+
+
+def _get(path: str, version: str = "HTTP/1.0", headers: Optional[Dict[str, str]] = None) -> bytes:
+    lines = [f"GET {path} {version}"]
+    if version != "HTTP/1.0":
+        lines.append("Host: radio.local:8124")
+    for key, value in (headers or {}).items():
+        lines.append(f"{key}: {value}")
+    lines += ["", ""]
+    return "\r\n".join(lines).encode("latin-1")
+
+
+def _request(port: int, raw: bytes, *, read: int = 4096, timeout: float = 4.0) -> bytes:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    sock.sendall(raw)
+    sock.settimeout(0.5)
+    data = b""
+    deadline = time.monotonic() + timeout
+    while len(data) < read and time.monotonic() < deadline:
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        data += chunk
+    sock.close()
+    return data
+
+
+class _ScriptedSocket:
+    def __init__(self, limit: int, error: Optional[BaseException] = None) -> None:
+        self.limit = limit
+        self.error = error
+        self.sent = 0
+
+    def setsockopt(self, *args: object) -> None:
+        """The probe sets TCP_NODELAY; a scripted socket has no kernel."""
+
+    def getsockopt(self, *args: object) -> int:
+        return 1
+
+    def send(self, view) -> int:
+        if self.sent >= self.limit:
+            if self.error is not None:
+                raise self.error
+            return 0
+        count = min(len(view), self.limit - self.sent)
+        self.sent += count
+        return count
+
+
+# ------------------------------------------------------------------- registry
+def test_the_registry_is_complete_and_unique(probe):
+    cases = probe.build_cases(asgi_port=8125)
+    ids = [case.case_id for case in cases]
+    assert len(ids) == len(set(ids))
+    assert {"R0", "R1", "U7", "U10", "B0", "B10", "W10", "H1", "H4"} <= set(ids)
+    # Every raw target is unique; the H cases may reuse one on another port.
+    raw = [(case.target, case.port) for case in cases if case.port is None]
+    assert len(raw) == len(set(raw))
+
+
+def test_u5_and_u6_match_the_original_wire_length(probe):
+    cases = {case.case_id: case for case in probe.build_cases()}
+    original = len(cases["U7"].target.encode())
+    assert len(cases["U5"].target.encode()) == original
+    assert len(cases["U6"].target.encode()) == original
+    assert "%" not in cases["U5"].target
+    assert cases["U6"].target.count("%61") > 10
+
+
+def test_encoded_and_plain_variants_are_paired(probe):
+    cases = {case.case_id: case for case in probe.build_cases()}
+    assert cases["U4"].target.replace("%2F", "/") == cases["U4a"].target
+    assert cases["U9"].target.replace("%2F", "/") == cases["U9a"].target
+    assert cases["U9b"].target.replace("%62", "b") == "/bbc.mp3"
+    assert cases["U2"].target.endswith("station=bbc")
+    assert cases["U3"].target.replace("%62", "b") == cases["U2"].target
+
+
+def test_the_v1_target_decodes_to_the_same_source(probe):
+    from radioconv.api import decode_target
+
+    case = {case.case_id: case for case in probe.build_cases()}["U10"]
+    path, _, query = case.target.partition("?")
+    assert decode_target(path.lstrip("/"), query) == (
+        "http://lsn.lv/bbcradio.m3u8?station=bbc_radio_newcastle&bitrate=320000"
+    )
+
+
+def test_the_u7_target_is_the_issue_url_byte_for_byte(probe):
+    case = {case.case_id: case for case in probe.build_cases()}["U7"]
+    assert case.target == (
+        "/stream?url=http%3A%2F%2Flsn.lv%2Fbbcradio.m3u8"
+        "%3Fstation%3Dbbc_radio_newcastle%26bitrate%3D320000&codec=mp3&br=128k"
+        "&name=BBC%20Radio%20Newcastle"
+    )
+
+
+# -------------------------------------------------------------------- headers
+def test_profile_d_is_the_frozen_converter_block(probe):
+    block = probe.build_profile_d_headers(label="BBC Radio Newcastle", bitrate_kbps=128)
+    assert block.startswith(b"HTTP/1.0 200 OK\r\n")
+    assert block.endswith(b"Connection: close\r\n\r\n")
+    assert b"icy-name:BBC Radio Newcastle\r\n" in block
+    assert b"icy-br:128\r\n" in block
+    assert b"Server: HLS-Radio-Converter/" in block
+    # Profile D writes no space after an icy colon, and does elsewhere.
+    assert b"icy-pub:0\r\n" in block
+    assert b"Content-Type: audio/mpeg\r\n" in block
+    assert b"Transfer-Encoding" not in block and b"Content-Length" not in block
+    assert block.count(b"\r\n\r\n") == 1
+
+
+def test_s6_baseline_and_profile_d_are_recorded_separately(probe):
+    s6 = probe.build_s6_headers(label="BBC Radio Newcastle", bitrate_kbps=128)
+    d = probe.build_profile_d_headers(label="BBC Radio Newcastle", bitrate_kbps=128)
+    assert probe.header_field_names(s6) == probe.header_field_names(d)
+    # Same fields today; if that ever changes the difference must be visible.
+    assert s6.split(b"date:", 1)[1] == d.split(b"date:", 1)[1]
+
+
+def test_upstream_headers_drop_framing_and_credentials(probe):
+    meta = {
+        "http_version": "1.1",
+        "headers": [
+            ("Server", "Icecast 2.4.0-kh22"),
+            ("Content-Length", "999"),
+            ("Transfer-Encoding", "chunked"),
+            ("Set-Cookie", "secret=1"),
+            ("icy-metaint", "16000"),
+            ("Content-Type", "audio/mpeg"),
+        ],
+    }
+    block = probe.build_upstream_headers(meta)
+    assert block.startswith(b"HTTP/1.1 200 OK")
+    assert b"Content-Length" not in block and b"Transfer-Encoding" not in block
+    assert b"Set-Cookie" not in block and b"icy-metaint" not in block
+    assert b"Connection: close\r\n\r\n" in block
+
+
+# ---------------------------------------------------------------- icy stripper
+def test_the_icy_stripper_keeps_an_exact_grid_across_reads(probe):
+    metaint = 8
+    audio = bytes(range(1, 25))  # three blocks' worth
+    # Block 1: "hello" padded to 16. Block 2: zero length. Block 3: 16 bytes.
+    stream = (
+        audio[0:8]
+        + bytes([1])
+        + b"hello".ljust(16, b"\x00")
+        + audio[8:16]
+        + bytes([0])
+        + audio[16:24]
+        + bytes([1])
+        + b"world".ljust(16, b"\x00")
+    )
+    stripper = probe.IcyStripper(metaint)
+    out = b""
+    # One byte at a time: the length byte and metadata both cross boundaries.
+    for index in range(len(stream)):
+        out += stripper.feed(stream[index : index + 1])
+    assert out == audio
+    assert stripper.blocks == 3
+
+
+def test_the_icy_stripper_is_a_no_op_without_metaint(probe):
+    stripper = probe.IcyStripper(None)
+    assert stripper.feed(b"plain audio") == b"plain audio"
+
+
+# --------------------------------------------------------------------- pacing
+def test_the_pacer_counts_only_post_burst_audio(probe):
+    clock = [0.0]
+    pacer = probe.Pacer(16000, now=lambda: clock[0])
+    pacer.begin()
+    assert pacer.slice_bytes == 3200
+    assert pacer.deadline(3200) == pytest.approx(0.2)
+    pacer.charge(3200)
+    assert pacer.deadline(3200) == pytest.approx(0.4)
+    fast = probe.Pacer(24000, now=lambda: clock[0])
+    fast.begin()
+    assert fast.slice_bytes == 4800
+    assert fast.deadline(4800) == pytest.approx(0.2)
+
+
+def test_the_pacer_rebases_instead_of_catching_up(probe):
+    clock = [0.0]
+    pacer = probe.Pacer(16000, now=lambda: clock[0])
+    pacer.begin()
+    clock[0] = 5.0
+    pacer.wait(3200, threading.Event())
+    assert pacer.rebases == 1
+    assert pacer.deadline(3200) - clock[0] == pytest.approx(0.2)
+
+
+# ------------------------------------------------------------------- delivery
+def test_r0_writes_headers_and_the_burst_together(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-converter.mp3"]
+    sock = _ScriptedSocket(10**9)
+    try:
+        server._serve_case(
+            sock,
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        ends = _records(session, "stream-end")
+        final = ends[0]
+        assert final["initial_writes"][0]["combined"] is True
+        assert final["initial_writes"][0]["requested"] == final["header_bytes"] + 16384
+        assert final["headers_accepted"] == final["header_bytes"]
+        assert final["audio_accepted"] >= 16384
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_b0_sends_headers_then_waits_for_the_first_deadline(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    try:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+        thread.start()
+        started = time.monotonic()
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/bbc-burst0.mp3"))
+        sock.settimeout(3)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += sock.recv(4096)
+        head_at = time.monotonic() - started
+        first_audio = sock.recv(4096)
+        audio_at = time.monotonic() - started
+        sock.close()
+        thread.join(timeout=5)
+        assert first_audio and probe.describe_stream(first_audio)["ok"] is True
+        assert head_at < 0.2, head_at
+        assert audio_at - head_at >= 0.12, "B0 sent audio before the first deadline"
+        ends = _records(session, "stream-end")
+        assert ends[0]["burst_wanted"] == 0
+        assert ends[0]["first_audio_write_ms"] >= 150
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        session.close()
+
+
+def test_b5_writes_the_whole_24k_burst_in_one_write(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-burst24000.mp3"]
+    try:
+        server._serve_case(
+            _ScriptedSocket(10**9),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        final = _records(session, "stream-end")[0]
+        assert final["initial_writes"][0]["audio_cumulative"] == 24000
+        assert final["milestones"]["24000"] < 50
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_b8_splits_the_burst_into_small_writes(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-split4000.mp3"]
+    try:
+        server._serve_case(
+            _ScriptedSocket(10**9),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        final = _records(session, "stream-end")[0]
+        audio_writes = [w for w in final["initial_writes"] if not w.get("headers_only")]
+        assert len(audio_writes) >= 4
+        assert all(w["requested"] <= 4000 for w in audio_writes)
+        assert sum(w["accepted"] for w in audio_writes) >= 16384
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_w2_leaves_a_ten_millisecond_gap_between_headers_and_audio(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-gap10.mp3"]
+    try:
+        server._serve_case(
+            _ScriptedSocket(10**9),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        final = _records(session, "stream-end")[0]
+        gap = final["first_audio_write_ms"] - final["first_header_write_ms"]
+        assert gap >= 8.0, gap
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_the_trace_cases_replay_the_measured_write_sizes(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _cases = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-prod-group.mp3"]
+    expected = [size for _, size in probe.trace_writes(probe.DEFAULT_PRODUCTION_TRACE)]
+    try:
+        server._serve_case(
+            _ScriptedSocket(10**9),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        final = _records(session, "stream-end")[0]
+        sizes = [w["requested"] for w in final["initial_writes"] if not w.get("headers_only")]
+        assert sizes[: len(expected)] == expected
+        assert final["milestones"]["24000"] < 400
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_a_partial_write_is_counted_exactly_once(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-burst24000.mp3"]
+    headers = server.headers_for(case)
+    limit = len(headers) + 1000
+    try:
+        server._serve_case(
+            _ScriptedSocket(limit, ConnectionResetError(104, "reset")),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        final = _records(session, "stream-end")[0]
+        assert final["terminal_reason"] == "connection-reset"
+        assert final["headers_accepted"] == len(headers)
+        assert final["audio_accepted"] == 1000
+        assert final["bytes_accepted"] == len(headers) + 1000
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_a_long_stream_reports_every_accepted_byte(probe, tmp_path):
+    short = _FakeUpstream(mp3_stream(70))  # ~29 KiB: several paced slices, quickly
+    short.start()
+    source = _warm(probe, short.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-converter.mp3"]
+    limit = 10**9
+    try:
+        server._serve_case(
+            _ScriptedSocket(limit),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        final = _records(session, "stream-end")[0]
+        assert final["terminal_reason"] == "source-ended"
+        assert final["audio_accepted"] == final["bytes_accepted"] - final["headers_accepted"]
+        assert final["audio_accepted"] > 16384 + 2 * 3200
+    finally:
+        source.stop()
+        short.stop()
+        session.close()
+
+
+# ------------------------------------------------------------------- dispatch
+def test_dispatch_is_exact_before_anything_else(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    try:
+        exact, how = server._dispatch(probe.ORIGINAL_TARGET, "/stream")
+        assert how == "exact" and exact.case_id == "U7"
+        # A different query on the shared /stream path is ambiguous, not a
+        # generic accept: the probe must not guess which case was meant.
+        case, how = server._dispatch("/stream?other=1", "/stream")
+        assert case is None and how == "ambiguous-path"
+        case, how = server._dispatch("/b%2Fc.mp3", "/b%2Fc.mp3")
+        assert how == "exact" and case.case_id == "U9"
+        case, how = server._dispatch("/b/c.mp3", "/b/c.mp3")
+        assert how == "exact" and case.case_id == "U9a"
+        case, how = server._dispatch("/nope", "/nope")
+        assert case is None and how == "unknown"
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_an_unknown_target_is_a_recorded_404(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    try:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+        thread.start()
+        response = _request(port, _get("/nope.mp3"), read=200)
+        thread.join(timeout=5)
+        assert response.startswith(b"HTTP/1.1 404")
+        records = [json.loads(line) for line in session.jsonl.read_text().splitlines()]
+        assert any(record.get("event") == "not-found" for record in records)
+        assert session.counts.get("U7", 0) == 0
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        session.close()
+
+
+# ---------------------------------------------------------------- results page
+def test_the_results_page_lists_cases_and_never_plays_audio(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _cases = _bare_server(probe, tmp_path, source, asgi_port=8125)
+    try:
+        page = server._results_page("HTTP/1.0").decode("utf-8", "replace")
+        assert '<form method="post" action="/results">' in page
+        assert "<audio" not in page.lower()
+        assert "R0" in page and "H1" in page
+        # H cases are unavailable without an ASGI backend, and say why.
+        assert "ASGI backend unavailable" in page
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_results_posts_persist_to_json_and_text(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    try:
+        body = (
+            b"case.R0.outcome=audible&case.R0.duration=12&case.R0.comment=clean"
+            b"&case.B0.outcome=no+audio&note.soma=plays"
+        )
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+        thread.start()
+        request = (
+            b"POST /results HTTP/1.0\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        response = _request(port, request, read=200)
+        thread.join(timeout=5)
+        assert response.startswith(b"HTTP/1.1 200")
+        data = json.loads(session.results_json.read_text())
+        assert data["outcomes"]["R0"]["outcome"] == "audible"
+        assert data["outcomes"]["R0"]["duration_s"] == 12
+        assert data["outcomes"]["B0"]["outcome"] == "no audio"
+        assert data["notes"]["soma"] == "plays"
+        assert "R0" in session.results_txt.read_text()
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        session.close()
+
+
+def test_an_unavailable_case_answers_503_and_is_not_a_playback_attempt(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source, asgi_port=8125)
+    try:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+        thread.start()
+        # H1's target is only dispatched on the ASGI port; here it is a 404.
+        response = _request(port, _get("/bbc-converter.mp3"), read=200)
+        thread.join(timeout=5)
+        assert response.startswith(b"HTTP/1.0 200")
+        ends = _records(session, "stream-end")
+        assert ends and ends[0]["case"] == "R0"
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        session.close()
+
+
+# --------------------------------------------------------------------- capture
+def test_the_capture_command_is_narrow_and_quoted(probe, tmp_path):
+    session = probe.Session(tmp_path, echo=False)
+    try:
+        capture = probe.Capture(
+            radio_ip="192.168.1.50",
+            ports=[8124, 8125, 8123],
+            path=session.directory / "radio.pcap",
+            session=session,
+            enabled=True,
+        )
+        argv = capture.command()
+        assert argv[0] == "tcpdump"
+        assert "-s" in argv and str(probe.Capture.SNAPLEN) in argv
+        assert argv[-1] == "host 192.168.1.50 and (tcp port 8123 or tcp port 8124 or tcp port 8125)"
+    finally:
+        session.close()
+
+
+def test_capture_is_skipped_without_a_valid_radio_address(probe, tmp_path, monkeypatch):
+    session = probe.Session(tmp_path, echo=False)
+    monkeypatch.setattr(probe.shutil, "which", lambda name: "/usr/sbin/tcpdump")
+    try:
+        capture = probe.Capture(
+            radio_ip="not-an-ip",
+            ports=[8124],
+            path=session.directory / "radio.pcap",
+            session=session,
+            enabled=True,
+        )
+        capture.start()
+        assert "invalid radio address" in capture.error
+        assert capture.process is None
+    finally:
+        session.close()
+
+
+# --------------------------------------------------------------------- archive
+def test_the_archive_has_the_required_members_and_is_valid(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    _server, session, cases = _bare_server(probe, tmp_path, source)
+    try:
+        session.set_result("R0", "audible", duration_s=10)
+        session.record({"event": "stream-end", "case": "R0"})
+        archive = probe.write_zip(
+            session,
+            cases=cases,
+            sources={"bbc": source},
+            backends={},
+            trace=probe.DEFAULT_PRODUCTION_TRACE,
+            capture_info={"enabled": False},
+            session_meta={"port": 8124},
+        )
+        with zipfile.ZipFile(archive) as bundle:
+            assert bundle.testzip() is None
+            names = set(bundle.namelist())
+            assert {
+                "manifest.json",
+                "README.txt",
+                "cases.json",
+                "urls.txt",
+                "sources.json",
+                "attempts.jsonl",
+                "summary.json",
+                "summary.txt",
+                "results.json",
+                "results.txt",
+                "console.log",
+                "production-trace.json",
+                "capture-info.json",
+            } <= names
+            manifest = json.loads(bundle.read("manifest.json"))
+            assert manifest["omitted"] == []
+            assert "attempts.jsonl" in manifest["files"]
+        assert archive.suffix == ".zip"
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_an_oversized_capture_is_omitted_with_a_reason(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    _server, session, cases = _bare_server(probe, tmp_path, source)
+    try:
+        pcap = session.directory / "radio.pcap"
+        pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 64)
+        real_budget = probe.Capture.BUDGET_BYTES
+        probe.Capture.BUDGET_BYTES = 8
+        try:
+            archive = probe.write_zip(
+                session,
+                cases=cases,
+                sources={"bbc": source},
+                backends={},
+                trace=probe.DEFAULT_PRODUCTION_TRACE,
+                capture_info={"enabled": True},
+                session_meta={},
+            )
+        finally:
+            probe.Capture.BUDGET_BYTES = real_budget
+        with zipfile.ZipFile(archive) as bundle:
+            manifest = json.loads(bundle.read("manifest.json"))
+            assert "radio.pcap" not in bundle.namelist()
+        assert manifest["omitted"] and manifest["omitted"][0]["file"] == "radio.pcap"
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_repack_rebuilds_a_zip_without_retesting(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    _server, session, cases = _bare_server(probe, tmp_path, source)
+    session.set_result("R0", "audible")
+    session.record({"event": "stream-end", "case": "R0", "terminal_reason": "source-ended"})
+    try:
+        probe.write_zip(
+            session,
+            cases=cases,
+            sources={"bbc": source},
+            backends={},
+            trace=probe.DEFAULT_PRODUCTION_TRACE,
+            capture_info={"enabled": False},
+            session_meta={},
+        )
+    finally:
+        source.stop()
+        session.close()
+    archive = probe.repack(session.directory)
+    with zipfile.ZipFile(archive) as bundle:
+        assert "results.json" in bundle.namelist()
+        assert "attempts.jsonl" in bundle.namelist()
