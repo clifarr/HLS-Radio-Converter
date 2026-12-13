@@ -1199,3 +1199,372 @@ def test_the_archive_inventory_matches_its_members(probe, tmp_path, upstream):
     finally:
         source.stop()
         session.close()
+
+
+# --------------------------------------------------------------- capture pcap
+def _pcap_global(linktype: int = 1) -> bytes:
+    import struct
+
+    return struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, linktype)
+
+
+def _ipv4_tcp(src: str, dst: str, sport: int, dport: int, payload: bytes, *, flags: int) -> bytes:
+    import struct
+
+    tcp = struct.pack(">HHIIBBHHH", sport, dport, 0, 0, 5 << 4, flags, 8192, 0, 0)
+    total = 20 + len(tcp) + len(payload)
+    ip = struct.pack(
+        ">BBHHHBBH4s4s",
+        0x45,
+        0,
+        total,
+        0,
+        0,
+        64,
+        6,
+        0,
+        socket.inet_aton(src),
+        socket.inet_aton(dst),
+    )
+    ethernet = b"\x02\x00\x00\x00\x00\x01\x02\x00\x00\x00\x00\x02\x08\x00"
+    return ethernet + ip + tcp + payload
+
+
+def _pcap_record(frame: bytes, ts: float) -> bytes:
+    import struct
+
+    sec = int(ts)
+    usec = int((ts - sec) * 1_000_000)
+    return struct.pack("<IIII", sec, usec, len(frame), len(frame)) + frame
+
+
+def _read_pcap(path: Path):
+    import struct
+
+    data = path.read_bytes()
+    magic = data[:4]
+    order = "<" if magic == b"\xd4\xc3\xb2\xa1" else ">"
+    linktype = struct.unpack(order + "I", data[20:24])[0]
+    records = []
+    offset = 24
+    while offset + 16 <= len(data):
+        sec, usec, incl, orig = struct.unpack(order + "IIII", data[offset : offset + 16])
+        offset += 16
+        records.append((sec + usec / 1e6, data[offset : offset + incl], orig))
+        offset += incl
+    return linktype, records
+
+
+def test_the_capture_collector_keeps_late_startup_and_teardown(probe, tmp_path):
+    """A budget spent on early audio must not hide a later retry's startup."""
+    session = probe.Session(tmp_path, echo=False)
+    try:
+        capture = probe.Capture(
+            radio_ip="192.168.1.50",
+            ports=[8124, 8125],
+            path=session.directory / "radio.pcap",
+            session=session,
+            enabled=True,
+        )
+        frames = []
+        ts = 1000.0
+        radio, server = "192.168.1.50", "192.168.1.10"
+        # Early flow: handshake, request, then 400 KiB of server audio.
+        frames.append((ts, _ipv4_tcp(radio, server, 40000, 8124, b"", flags=0x02)))
+        frames.append((ts + 0.01, _ipv4_tcp(server, radio, 8124, 40000, b"", flags=0x12)))
+        frames.append(
+            (
+                ts + 0.02,
+                _ipv4_tcp(radio, server, 40000, 8124, b"GET /a HTTP/1.0\r\n\r\n", flags=0x18),
+            )
+        )
+        for _ in range(400):
+            ts += 0.01
+            frames.append((ts, _ipv4_tcp(server, radio, 8124, 40000, b"x" * 1000, flags=0x18)))
+        # Late ASGI retry, long after the early flow's audio.
+        ts += 5.0
+        frames.append((ts, _ipv4_tcp(radio, server, 40002, 8125, b"", flags=0x02)))
+        frames.append((ts + 0.01, _ipv4_tcp(server, radio, 8125, 40002, b"", flags=0x12)))
+        frames.append(
+            (
+                ts + 0.02,
+                _ipv4_tcp(radio, server, 40002, 8125, b"GET /h1 HTTP/1.0\r\n\r\n", flags=0x18),
+            )
+        )
+        for index in range(40):
+            frames.append(
+                (
+                    ts + 0.03 + index * 0.001,
+                    _ipv4_tcp(server, radio, 8125, 40002, b"y" * 500, flags=0x18),
+                )
+            )
+        frames.append((ts + 0.5, _ipv4_tcp(server, radio, 8125, 40002, b"", flags=0x11)))
+        stream = __import__("io").BytesIO(
+            _pcap_global() + b"".join(_pcap_record(frame, at) for at, frame in frames)
+        )
+        capture._collect(stream)
+        assert capture.error == ""
+        out = session.directory / "radio.pcap"
+        assert out.exists(), "no compact capture written"
+        linktype, records = _read_pcap(out)
+        assert linktype == 1
+        # Late flow is present, including its request, startup payload and FIN.
+        late = [record for record in records if b"GET /h1" in record[1]]
+        assert late, "the late retry's request was dropped"
+        late_payload = sum(len(record[1]) for record in records if b"y" * 50 in record[1])
+        assert late_payload >= 4 * 500
+        assert any(b"\x00" in record[1][-40:] and len(record[1]) == 54 for record in records), (
+            "no FIN/ACK retained"
+        )
+        assert capture.stats["packets_retained"] < capture.stats["packets_read"]
+        assert capture.stats["bytes_retained"] <= capture.RETAIN_BYTES
+    finally:
+        session.close()
+
+
+def test_capture_start_reports_missing_tcpdump_and_bad_ip(probe, tmp_path, monkeypatch):
+    session = probe.Session(tmp_path, echo=False)
+    try:
+        monkeypatch.setattr(probe.shutil, "which", lambda name: None)
+        capture = probe.Capture(
+            radio_ip="192.168.1.50",
+            ports=[8124],
+            path=session.directory / "radio.pcap",
+            session=session,
+            enabled=True,
+        )
+        capture.start()
+        assert "not installed" in capture.error
+        monkeypatch.setattr(probe.shutil, "which", lambda name: "/usr/sbin/tcpdump")
+        bad = probe.Capture(
+            radio_ip="nope",
+            ports=[8124],
+            path=session.directory / "radio2.pcap",
+            session=session,
+            enabled=True,
+        )
+        bad.start()
+        assert "invalid radio address" in bad.error
+        skipped = probe.Capture(
+            radio_ip="",
+            ports=[8124],
+            path=session.directory / "radio3.pcap",
+            session=session,
+            enabled=False,
+        )
+        skipped.start()
+        assert "--radio-ip" in skipped.error
+    finally:
+        session.close()
+
+
+# ------------------------------------------------------ ASGI message records
+@requires_asgi
+def test_asgi_records_every_startup_message(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    backend, session, _cases, port = _asgi_backend(probe, tmp_path, source)
+    try:
+        _request(port, _get("/bbc-converter.mp3"), read=17000, timeout=4)
+        deadline = time.monotonic() + 8
+        ends: List[Dict] = []
+        while time.monotonic() < deadline:
+            ends = _records(session, "stream-end", timeout=0.1)
+            if ends:
+                break
+            time.sleep(0.05)
+        final = ends[0]
+        messages = final["initial_messages"]
+        assert messages, "no per-message startup record"
+        assert messages[0]["requested"] == 16384
+        assert messages[0]["attempt_ms"] <= messages[0]["completed_ms"]
+        assert final["body_bytes_submitted"] >= 16384
+        assert final["burst_sha256"]
+        assert final["initial_window_sha256"] == final["burst_sha256"]
+    finally:
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+@requires_asgi
+def test_asgi_h3_message_sizes_sum_to_the_trace(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    backend, session, _cases, port = _asgi_backend(probe, tmp_path, source)
+    expected = [size for _, size in probe.trace_writes(probe.DEFAULT_PRODUCTION_TRACE)]
+    try:
+        _request(port, _get("/bbc-prod-group.mp3"), read=sum(expected) + 4000, timeout=5)
+        deadline = time.monotonic() + 8
+        ends: List[Dict] = []
+        while time.monotonic() < deadline:
+            ends = _records(session, "stream-end", timeout=0.1)
+            if ends:
+                break
+            time.sleep(0.05)
+        final = ends[0]
+        sizes = [message["requested"] for message in final["initial_messages"]]
+        assert sizes[: len(expected)] == expected, (sizes[: len(expected)], expected)
+        assert sum(sizes[: len(expected)]) == sum(expected)
+    finally:
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+@requires_asgi
+def test_asgi_disconnect_during_burst_is_not_a_playback_attempt(probe, tmp_path):
+    """A reset while waiting for the burst must not look like a played stream."""
+    import struct
+
+    # A source with less than one burst buffered and no producer: _collect()
+    # waits for the deadline, which is exactly the window a reset can land in.
+    source = probe.Source("bbc", "http://127.0.0.1:1/x", prebuffer=131072, max_buffer=262144)
+    audio = mp3_stream(20)[:8000]
+    source.format = probe.describe_stream(audio)
+    source.buffer = bytearray(audio)
+    source.base = 0
+    source.ready.set()
+    port = _free_port()
+    session = probe.Session(tmp_path, echo=False)
+    cases = probe.build_cases(asgi_port=port - 1)
+    backend = probe.AsgiBackend(
+        cases=cases,
+        sources={"bbc": source},
+        session=session,
+        label="Probe Relay",
+        bitrate_kbps=128,
+        host="127.0.0.1",
+        port=port,
+        backend_name="asgi",
+    )
+    assert backend.start() is True, backend.reason
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/bbc-converter.mp3"))
+        time.sleep(0.3)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        deadline = time.monotonic() + 8
+        records: List[Dict] = []
+        while time.monotonic() < deadline:
+            records = (
+                [
+                    json.loads(line)
+                    for line in session.jsonl.read_text().splitlines()
+                    if line.strip()
+                ]
+                if session.jsonl.exists()
+                else []
+            )
+            if any(r.get("event") in ("asgi-aborted", "stream-end") for r in records):
+                break
+            time.sleep(0.05)
+        aborted = [r for r in records if r.get("event") == "asgi-aborted"]
+        starts = [r for r in records if r.get("event") == "stream-start"]
+        assert aborted, "a reset during the burst left no record"
+        assert not starts
+        assert aborted[0]["terminal_reason"] == "asgi-disconnect"
+        assert aborted[0]["disconnect_detected"] is True
+        assert session.counts.get("H1", 0) == 0
+        deadline = time.monotonic() + 5
+        while source._cursors and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not source._cursors
+    finally:
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+# ------------------------------------------------------------- URL override
+def test_the_default_targets_are_the_issue_bytes(probe):
+    cases = {case.case_id: case for case in probe.build_cases()}
+    assert cases["U7"].target == probe.ORIGINAL_TARGET
+    assert cases["U8"].target == probe.MINIMAL_TARGET
+    assert len(cases["U5"].target.encode()) == len(probe.ORIGINAL_TARGET.encode())
+
+
+def test_a_custom_target_generates_matched_controls(probe):
+    custom = probe.stream_target_from_url("http://example.com/a.m3u8?x=1&y=2", "codec=mp3&br=128k")
+    assert custom is not None
+    cases = {
+        case.case_id: case
+        for case in probe.build_cases(
+            test_target=custom,
+            converter_url=(
+                "http://127.0.0.1:8123/stream?url="
+                "http%3A%2F%2Fexample.com%2Fa.m3u8%3Fx%3D1%26y%3D2&codec=mp3"
+            ),
+        )
+    }
+    assert cases["U7"].target == custom
+    assert len(cases["U5"].target) == len(custom)
+    assert len(cases["U6"].target) == len(custom)
+    # The minimally encoded variant keeps the inner & escaped.
+    inner = cases["U8"].target[len("/stream?url=") :].split("&", 1)[0]
+    assert "%26" in inner and "&" not in inner
+    # The v1 shape decodes to the same source.
+    from radioconv.api import decode_target
+
+    path, _, query = cases["U10"].target.partition("?")
+    assert decode_target(path.lstrip("/"), query) == "http://example.com/a.m3u8?x=1&y=2"
+
+
+def test_b9_is_a_primary_case(probe):
+    assert "B9" in probe.PRIMARY_ORDER
+    assert probe.PRIMARY_ORDER.index("B9") == 9
+
+
+# ------------------------------------------------------------ burst hashing
+def test_the_burst_hash_matches_the_first_bytes_the_client_receives(probe, tmp_path):
+    import hashlib
+
+    upstream = _FakeUpstream(mp3_stream(80))
+    upstream.start()
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    try:
+        for path in ("/bbc-converter.mp3", "/bbc-burst512.mp3", "/bbc-burst0.mp3"):
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+
+            def serve_one(sock=listener) -> None:
+                server.handle(*sock.accept())
+
+            thread = threading.Thread(target=serve_one, daemon=True)
+            thread.start()
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            sock.sendall(_get(path))
+            sock.settimeout(1.0)
+            data = b""
+            while len(data.partition(b"\r\n\r\n")[2]) < 16384:
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+            sock.close()
+            thread.join(timeout=5)
+            body = data.partition(b"\r\n\r\n")[2]
+            final = [
+                record
+                for record in _records(session, "stream-end", timeout=3)
+                if record.get("path") == path
+                or record.get("case")
+                == {
+                    "/bbc-converter.mp3": "R0",
+                    "/bbc-burst512.mp3": "B1",
+                    "/bbc-burst0.mp3": "B0",
+                }[path]
+            ][-1]
+            assert final["initial_window_sha256"] == hashlib.sha256(body[:16384]).hexdigest(), path
+            assert final["initial_window_bytes"] == min(len(body), 16384)
+            listener.close()
+    finally:
+        server.stop()
+        source.stop()
+        upstream.stop()
+        session.close()

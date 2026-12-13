@@ -42,18 +42,28 @@ Options: `--converter-url`, `--upstream`, `--host`, `--port`, `--radio-ip`,
 `/results` and `/urls.txt` stay reachable so the operator can use the page.
 Packet capture is optional, needs `--capture` and a valid `--radio-ip`, and is
 skipped with a recorded reason when tcpdump or permissions are unavailable. It
-covers the raw port, both ASGI ports and the converter's port, filtered to the
-radio only, with a 1024-byte snaplen. tcpdump stops at a 5 MiB soft limit; a
-capture file is only omitted if it would push the archive over its hard ceiling,
-and any omission is listed with its reason. The capture is continuous, so a very
-long session can spend its budget on early cases; the bundle records the bytes,
-time range and tcpdump's own packet/drop counters rather than pretending the
-coverage is complete.
+covers the raw port, the converter's port and every active ASGI port (including
+the stock h11 listener), filtered to the radio only.
+
+It is a **streaming selective** capture, not a continuous full-payload one.
+tcpdump writes pcap to the probe, which keeps a valid subset of complete original
+records: handshake, request/response headers, the first ~20 KiB of server
+payload and ~4 KiB of client payload per flow, every FIN/RST, and a few sampled
+later packets. Long steady audio is dropped and counted. At 128 kbit/s a
+continuous capture spends its whole budget in the first few tests; this way every
+test and retry keeps its startup and teardown evidence. The retained ceiling is
+3 MiB and the file is a normal pcap with the original global header, so it opens
+in Wireshark. It has gaps: `capture-info.json` records the policy, counts,
+retained bytes, time range, unsupported packets and tcpdump's own counters, and
+the bundle never claims complete coverage. IPv4 TCP on Ethernet/SLL/SLL2 is
+understood; anything else is counted as unsupported rather than misparsed.
 
 ## One session, one ZIP
 
-The probe prints a short **primary** list and the optional follow-ups, and every
-advertised endpoint is ready at once so the order is flexible. The reporter
+The probe prints a short **primary** list - R0, U7, U3, U5, B0, B3, B5, B8, W1,
+**B9**, H1, H2, H3 - and the optional follow-ups, and every advertised endpoint
+is ready at once so the order is flexible. B9 is the raw replay of the measured
+production startup and is the direct comparison for H3. The reporter
 records what was actually heard at `http://<pi>:8124/results` (or in
 `results.txt`), then presses Ctrl+C. The session directory receives one ordinary
 `.zip` - never a tarball - containing:
@@ -157,7 +167,10 @@ and the effective server options.
 
 The ASGI group is instrumented as carefully as the raw group, but its accounting
 is different and labelled as such: `body_bytes_submitted` counts bytes handed to
-`await send()`, not bytes the socket accepted. Uvicorn can return from `send()`
+`await send()`, not bytes the socket accepted. Every startup body message is
+recorded individually (`initial_messages`: attempt time, completion, requested
+bytes, cumulative submitted), so H3's groups can be compared with B9's raw write
+list. After the startup window only aggregate counters grow. Uvicorn can return from `send()`
 after a disconnect without delivering anything, so ASGI records never claim TCP
 acknowledgement, reset direction or playback. Every attempt has one start and one
 terminal record, including disconnects, source loss and shutdown; the terminal
@@ -165,8 +178,8 @@ reason is `asgi-disconnect`, `asgi-cancelled`, `source-ended`, `source-error`,
 `insufficient-audio`, `server-stopping` or `internal-error`.
 
 The initial burst is collected **before** `http.response.start`: H1/H2/H4 need
-16,384 validated audio bytes, H3 the full trace burst, with a five-second
-deadline. If it cannot be collected the answer is `503`, never a `200` with a
+16,384 validated audio bytes, H3 the full trace burst (all groups, not the first
+16 KiB), with a five-second deadline. If it cannot be collected the answer is `503`, never a `200` with a
 short body. The post-burst cadence uses the same byte-rate pacer as the raw
 cases (200 ms slices, 250 ms for H3), not a fixed sleep. A cancellation-aware
 receive task watches `http.disconnect`; the cursor is released exactly once on
@@ -233,6 +246,11 @@ authority on packet timing and reset direction.
   adapter and a comparable body pattern.
 - The production trace comes from the maintainer's machine and is derived from
   receive chunks, not instrumented application writes.
+- The compact capture is a selection, not a complete recording; its gaps are
+  recorded. Only IPv4 TCP is understood.
+- `--test-target` changes U7/U8/H2 and the length-matched controls together;
+  without it they stay the exact issue URL even when `--converter-url` points the
+  audio source elsewhere, and the provenance is recorded.
 - The ASGI group is a synthetic app using the real adapter; it is not the
   production streaming handler. `await send()` is not socket delivery.
 - A single continuous capture can favour early cases on a long session; the

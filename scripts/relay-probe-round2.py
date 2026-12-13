@@ -78,7 +78,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, ClassVar, Dict, Iterable, List, Optional, Tuple
 
 #: The converter's own stream for the issue's station, on loopback. The port is
 #: replaced by --converter-url when the service listens elsewhere.
@@ -1056,6 +1056,35 @@ def padded_targets(original: str) -> Tuple[str, str]:
     return plain, escaped
 
 
+def stream_target_from_url(url: str, controls: str) -> Optional[str]:
+    """The raw ``/stream?url=...`` target for *url*, escapes preserved.
+
+    Built by hand rather than with ``urlencode`` so the inner URL's escaping is
+    exactly what the caller supplied; re-encoding would silently change the
+    bytes under test.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    inner = url
+    return "/stream?url=" + urllib.parse.quote(inner, safe="") + "&" + controls
+
+
+def minimally_encode_stream_target(target: str) -> Optional[str]:
+    """Reduce a ``/stream?url=`` target's escaping, keeping the outer query valid.
+
+    Only the inner URL's ``&`` and ``#`` must stay escaped, or they would split
+    or terminate the outer query; ``?``, ``:``, ``/`` and ``=`` are safe.
+    """
+    if not target.startswith("/stream?url="):
+        return None
+    raw = target[len("/stream?url=") :]
+    inner, sep, rest = raw.partition("&")
+    decoded = urllib.parse.unquote(inner)
+    minimal = urllib.parse.quote(decoded, safe=":/?=%")
+    return "/stream?url=" + minimal + (sep + rest if sep else "")
+
+
 def v1_target(url: str, controls: str) -> str:
     """The converter's original ``/<percent-encoded-url>`` compatibility shape."""
     return "/" + urllib.parse.quote(url, safe="") + "?" + controls
@@ -1067,11 +1096,23 @@ def build_cases(
     upstream_url: str = DEFAULT_UPSTREAM,
     trace: Optional[Dict[str, Any]] = None,
     asgi_port: int = 0,
+    test_target: Optional[str] = None,
 ) -> List[Case]:
     trace = trace or DEFAULT_PRODUCTION_TRACE
     writes = trace_writes(trace)
     burst_total = sum(size for _, size in writes)
-    u5, u6 = padded_targets(ORIGINAL_TARGET)
+    # U7/H2 and the length-matched controls follow --test-target when given.
+    # Without it they stay the exact issue URL, even if --converter-url points
+    # the *audio source* somewhere else; that difference is recorded.
+    target = test_target or ORIGINAL_TARGET
+    u5, u6 = padded_targets(target)
+    minimal = minimally_encode_stream_target(target)
+    inner_url = None
+    if target.startswith("/stream?url="):
+        inner_url = urllib.parse.unquote(target[len("/stream?url=") :].split("&", 1)[0])
+    if inner_url is None:
+        parsed = urllib.parse.parse_qs(urllib.parse.urlsplit(converter_url).query)
+        inner_url = (parsed.get("url") or [None])[0]
     # The converter's real source URL, as the service itself would receive it.
     source_url = urllib.parse.parse_qs(urllib.parse.urlsplit(converter_url).query).get(
         "url", ["http://lsn.lv/bbcradio.m3u8?station=bbc_radio_newcastle&bitrate=320000"]
@@ -1125,16 +1166,16 @@ def build_cases(
         Case("U6", u6, group="U", intent="Percent-escaped query at the same wire length as U5."),
         Case(
             "U7",
-            ORIGINAL_TARGET,
+            target,
             group="U",
             optional=False,
             intent="The exact original failing target; only host and port differ.",
         ),
         Case(
             "U8",
-            MINIMAL_TARGET,
+            minimal or target,
             group="U",
-            intent="Original target with the inner URL only minimally encoded.",
+            intent="The same target with the inner URL only minimally encoded.",
         ),
         Case(
             "U9",
@@ -1371,7 +1412,7 @@ def build_cases(
             ),
             Case(
                 "H2",
-                ORIGINAL_TARGET,
+                target,
                 group="H",
                 burst=16384,
                 port=asgi_port,
@@ -1383,6 +1424,7 @@ def build_cases(
                 "/bbc-prod-group.mp3",
                 group="H",
                 burst=burst_total,
+                trace=writes,
                 port=asgi_port,
                 backend="asgi",
                 intent="The dev3 adapter with production-style small body messages.",
@@ -1898,6 +1940,10 @@ class Round2Server:
         headers = self.headers_for(case)
         header_bytes = len(headers)
         cursor = source.attach()
+        start_offset = cursor.offset
+        # Snapshot the audio this connection is about to receive, before the
+        # burst advances the cursor. One peek, never two racing ones.
+        prefix_snapshot = source.peek(start_offset, 16384)
         burst, complete = self._take_burst(cursor, case.burst)
         if case.burst and not complete:
             reason = (
@@ -1946,13 +1992,19 @@ class Round2Server:
             tcp_nodelay=actual_nodelay,
             format=source.format,
             first_audio_sha256_16k=source.first_audio_sha256,
-            buffer_offset=cursor.offset,
+            buffer_offset=start_offset,
+            burst_sha256=__import__("hashlib").sha256(burst).hexdigest(),
             #: Hash of the bytes this connection actually starts with, not the
             #: source's warm-up window: live audio differs between trials.
             initial_window_sha256=__import__("hashlib")
-            .sha256(source.peek(cursor.offset, 16384))
+            .sha256(burst[:16384] if len(burst) >= 16384 else prefix_snapshot[:16384])
             .hexdigest(),
-            initial_window_bytes=len(source.peek(cursor.offset, 16384)),
+            initial_window_bytes=len(
+                burst[:16384] if len(burst) >= 16384 else prefix_snapshot[:16384]
+            ),
+            initial_window_complete=(
+                len(burst[:16384] if len(burst) >= 16384 else prefix_snapshot[:16384]) >= 16384
+            ),
         )
         record.update(
             event="stream-start", time_to_headers_ms=round((time.monotonic() - started) * 1000, 2)
@@ -2272,8 +2324,9 @@ class Round2Server:
             status = case_status(case, self.sources, self.backends)
             suffix = "" if status.available else f"   [unavailable: {status.reason}]"
             port = case.port or self.port
+            marker = "primary" if case.case_id in PRIMARY_ORDER else "optional"
             lines.append(f"{case.case_id:<5} http://{host}:{port}{case.target}{suffix}")
-            lines.append(f"      {case.intent}")
+            lines.append(f"      [{marker}] {case.intent}")
         lines += ["", "Results page:", f"  http://{host}:{self.port}/results", ""]
         return "\n".join(lines)
 
@@ -2286,9 +2339,11 @@ class Round2Server:
                     f'<option value="{html.escape(outcome)}">{html.escape(outcome)}</option>'
                     for outcome in OUTCOMES
                 )
+                marker = "primary" if case.case_id in PRIMARY_ORDER else "optional"
                 rows.append(
                     "<tr>"
-                    f"<td><code>{html.escape(case.case_id)}</code></td>"
+                    f"<td><code>{html.escape(case.case_id)}</code><br>"
+                    f"<small>{marker}</small></td>"
                     f"<td>{html.escape(case.intent)}</td>"
                     f'<td><select name="case.{html.escape(case.case_id)}.outcome">'
                     f'<option value="">not tested</option>{options}</select></td>'
@@ -2751,17 +2806,60 @@ class AsgiBackend:
         source = self.sources[case.source]
         started = time.monotonic()
         cursor = source.attach()
+        start_offset = cursor.offset
+        # One snapshot, before the burst advances the cursor: this is the audio
+        # the radio is actually about to be sent, not the window after it.
+        prefix_snapshot = source.peek(start_offset, 16384)
         terminal: Dict[str, Any] = {}
         reason = "internal-error"
         body_bytes = 0
         body_messages = 0
+        initial_messages: List[Dict[str, Any]] = []
         milestones: Dict[str, float] = {}
         disconnect = asyncio.Event()
+        disconnect_at: Dict[str, Optional[float]] = {"ms": None}
         watcher: Optional[Any] = None
+        started_recorded = False
+        peer = scope.get("client") or ("?", 0)
+        record["peer_port"] = int(peer[1]) if len(peer) > 1 else None
+
+        async def watch_disconnect() -> None:
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    disconnect_at["ms"] = round((time.monotonic() - started) * 1000, 2)
+                    disconnect.set()
+                    return
+
+        def final_reason() -> str:
+            # A disconnect is never relabelled as a source EOF. If several end
+            # at once, the local cause wins: shutdown, then disconnect, then the
+            # source's own state.
+            if self.session.stopping.is_set():
+                return "server-stopping"
+            if disconnect.is_set():
+                return "asgi-disconnect"
+            if source.error is not None:
+                return "source-error"
+            return "source-ended"
+
         try:
+            watcher = asyncio.create_task(watch_disconnect())
             wanted = sum(size for _, size in case.trace) if case.trace else case.burst
-            burst, complete = await self._collect(cursor, wanted, self.BURST_DEADLINE)
-            if not complete:
+            burst = b""
+            deadline = time.monotonic() + self.BURST_DEADLINE
+            while len(burst) < wanted and time.monotonic() < deadline:
+                if disconnect.is_set():
+                    reason = "asgi-disconnect"
+                    return
+                chunk = await loop.run_in_executor(None, cursor.read, wanted - len(burst), 0.25)
+                if chunk is None:
+                    break
+                burst += chunk
+            if disconnect.is_set():
+                reason = "asgi-disconnect"
+                return
+            if len(burst) < wanted:
                 terminal = {
                     "reason": "insufficient-audio",
                     "burst_bytes": len(burst),
@@ -2782,6 +2880,7 @@ class AsgiBackend:
             if isinstance(measured, int) and measured > 0:
                 rate_bps = measured * 1000 // 8
             slice_seconds = 0.25 if case.pacing == "paced250" else case.slice_seconds
+            initial_window = burst[:16384] if len(burst) >= 16384 else prefix_snapshot[:16384]
             record.update(
                 case=case.case_id,
                 group=case.group,
@@ -2790,11 +2889,11 @@ class AsgiBackend:
                 profile=case.profile,
                 burst_wanted=wanted,
                 burst_bytes=len(burst),
-                initial_window_sha256=__import__("hashlib")
-                .sha256(source.peek(cursor.offset, 16384))
-                .hexdigest(),
-                initial_window_bytes=len(source.peek(cursor.offset, 16384)),
-                buffer_offset=cursor.offset,
+                burst_sha256=__import__("hashlib").sha256(burst).hexdigest(),
+                initial_window_sha256=__import__("hashlib").sha256(initial_window).hexdigest(),
+                initial_window_bytes=len(initial_window),
+                initial_window_complete=len(initial_window) >= 16384,
+                buffer_offset=start_offset,
                 pacing=case.pacing,
                 slice_seconds=slice_seconds,
                 rate_bps=rate_bps,
@@ -2803,20 +2902,18 @@ class AsgiBackend:
                     (name.decode("latin-1"), value.decode("latin-1"))
                     for name, value in self._header_pairs(case)
                 ],
-                framing="close-delimited (adapter)",
+                framing=(
+                    "stock h11 (may chunk or differ)"
+                    if self.stock_h11
+                    else "close-delimited (adapter)"
+                ),
                 event="stream-start",
                 time_to_headers_ms=round((time.monotonic() - started) * 1000, 2),
             )
             self.session.record(dict(record))
+            started_recorded = True
 
-            async def watch_disconnect() -> None:
-                while True:
-                    message = await receive()
-                    if message["type"] == "http.disconnect":
-                        disconnect.set()
-                        return
-
-            watcher = asyncio.create_task(watch_disconnect())
+            header_at = round((time.monotonic() - started) * 1000, 2)
             await send(
                 {
                     "type": "http.response.start",
@@ -2824,7 +2921,11 @@ class AsgiBackend:
                     "headers": self._header_pairs(case),
                 }
             )
-            record["first_header_send_ms"] = round((time.monotonic() - started) * 1000, 2)
+            record["first_header_send_ms"] = header_at
+            record["header_message"] = {
+                "attempt_ms": header_at,
+                "completed_ms": round((time.monotonic() - started) * 1000, 2),
+            }
 
             def milestone() -> None:
                 for value in MILESTONES:
@@ -2834,11 +2935,24 @@ class AsgiBackend:
 
             async def body(payload: bytes) -> None:
                 nonlocal body_bytes, body_messages
+                attempt = round((time.monotonic() - started) * 1000, 2)
+                entry = {
+                    "attempt_ms": attempt,
+                    "requested": len(payload),
+                    "cumulative_before": body_bytes,
+                    "completed_ms": None,
+                }
+                if len(initial_messages) < 32:
+                    # Startup groups plus a bounded amount of early body; after
+                    # that only aggregate counters grow.
+                    initial_messages.append(entry)
                 await send({"type": "http.response.body", "body": payload, "more_body": True})
+                entry["completed_ms"] = round((time.monotonic() - started) * 1000, 2)
                 body_bytes += len(payload)
                 body_messages += 1
+                entry["cumulative_after"] = body_bytes
                 if "first_body_send_ms" not in record:
-                    record["first_body_send_ms"] = round((time.monotonic() - started) * 1000, 2)
+                    record["first_body_send_ms"] = entry["completed_ms"]
                 milestone()
 
             if case.trace:
@@ -2847,14 +2961,12 @@ class AsgiBackend:
                 trace_started = time.monotonic()
                 for delay, size in case.trace:
                     if disconnect.is_set():
-                        reason = "asgi-disconnect"
                         break
                     wait = trace_started + delay - time.monotonic()
                     while wait > 0 and not disconnect.is_set():
                         await asyncio.sleep(min(wait, 0.05))
                         wait = trace_started + delay - time.monotonic()
                     if disconnect.is_set():
-                        reason = "asgi-disconnect"
                         break
                     piece = bytes(remaining[: min(size, len(remaining))])
                     remaining = remaining[len(piece) :]
@@ -2862,16 +2974,15 @@ class AsgiBackend:
                         await body(piece)
                 if remaining and not disconnect.is_set():
                     await body(bytes(remaining))
-            elif burst:
+            elif burst and not disconnect.is_set():
                 await body(burst)
-            if reason != "asgi-disconnect":
+            if not disconnect.is_set() and not self.session.stopping.is_set():
                 pacer = Pacer(rate_bps, slice_seconds=slice_seconds)
                 pacer.begin()
                 rebases = 0
                 while not disconnect.is_set() and not self.session.stopping.is_set():
                     chunk = await loop.run_in_executor(None, cursor.read, pacer.slice_bytes, 0.25)
                     if chunk is None:
-                        reason = "source-ended"
                         break
                     if not chunk:
                         continue
@@ -2882,7 +2993,6 @@ class AsgiBackend:
                             break
                         await asyncio.sleep(min(target - now, 0.05))
                     if disconnect.is_set():
-                        reason = "asgi-disconnect"
                         break
                     if time.monotonic() - target > Pacer.MAX_LAG:
                         pacer.rebase(time.monotonic())
@@ -2891,9 +3001,9 @@ class AsgiBackend:
                     pacer.charge(len(chunk))
                     record["pacer_rebases"] = rebases
                     record["audio_delivered"] = body_bytes - len(burst)
-                if reason == "internal-error":
-                    reason = "server-stopping" if self.session.stopping.is_set() else "source-ended"
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            if not disconnect.is_set():
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            reason = final_reason()
         except asyncio.CancelledError:
             reason = "asgi-cancelled"
             raise
@@ -2914,15 +3024,24 @@ class AsgiBackend:
                 terminal_reason=reason,
                 body_messages=body_messages,
                 body_bytes_submitted=body_bytes,
+                initial_messages=initial_messages,
                 milestones=milestones,
                 milestones_missing=[value for value in MILESTONES if str(value) not in milestones],
                 duration_s=round(time.monotonic() - started, 3),
                 overruns=cursor.overruns,
                 starved_s=round(cursor.starved_seconds, 3),
                 disconnect_detected=disconnect.is_set(),
+                disconnect_detected_ms=disconnect_at["ms"],
+                source_error=source.error,
                 accounting="ASGI body bytes submitted, not socket-accepted",
             )
-            self.session.record(final, count="attempt", key=case.case_id)
+            if started_recorded:
+                self.session.record(final, count="attempt", key=case.case_id)
+            else:
+                # A disconnect or 503 before the start event is infrastructure,
+                # not a playback attempt: never count it as one.
+                final["event"] = "asgi-aborted"
+                self.session.record(final, count="infrastructure", key=case.case_id)
             self.session.log(
                 f"[{case.case_id}] ASGI closed after {final['duration_s']}s, "
                 f"{body_bytes // 1024} KiB submitted: {reason}"
@@ -2939,22 +3058,41 @@ def _module_version(name: str) -> str:
 
 # -------------------------------------------------------------------- capture
 class Capture:
-    """A narrowly scoped, size-bounded tcpdump child.
+    """A bounded, evidence-preserving capture of the whole session.
 
-    Optional and never automatic: it needs ``--capture``, a validated radio
-    address and either root or a cached sudo timestamp. It captures only that
-    radio's traffic to the probe, ASGI and converter ports, with a small snaplen
-    so the archive stays attachable.
+    A continuous full-payload capture cannot work: 128 kbit/s of audio alone is
+    ~16 kB/s, so a 5 MiB budget is gone after a few early tests and the cases
+    that matter - the failures and retries - have no wire evidence at all.
+
+    So tcpdump streams pcap to this process and the collector keeps a *valid
+    subset* of complete original records: handshake, request/response headers,
+    the first ~20 KiB of each direction (enough for the 16-24 KiB startup
+    milestones), every FIN/RST, and a few sampled later packets per flow. Long
+    steady audio is dropped, and the drop is counted rather than pretended
+    away. The output is a normal pcap with the original global header, so it
+    opens in Wireshark; it has gaps, and ``capture-info.json`` says so.
     """
 
-    #: Compact by design: headers and early audio, not whole payloads.
-    SNAPLEN = 1024
-    #: Soft stop for tcpdump, well below the hard ZIP ceiling, so a slight
-    #: overshoot still fits and the capture is never discarded for size alone.
-    BUDGET_BYTES = 5 * 1024 * 1024
-    #: A capture larger than this cannot be attached sensibly; it is omitted
-    #: with a recorded reason rather than silently truncated mid-record.
+    #: Full snaplen: the collector decides what to keep, not tcpdump.
+    SNAPLEN = 65535
+    #: Retained bytes ceiling for the compact capture.
+    RETAIN_BYTES = 3 * 1024 * 1024
+    #: Per-direction startup payload kept in full.
+    STARTUP_PAYLOAD = 20 * 1024
+    #: Client requests are small; a few KiB is plenty.
+    CLIENT_PAYLOAD = 4 * 1024
+    #: Later packets sampled per flow, to show the stream continued and ended.
+    LATE_PACKETS = 6
+    #: A capture larger than this cannot be attached sensibly.
     HARD_BYTES = 9 * 1024 * 1024
+
+    #: pcap magic -> (struct byte order, timestamp divisor)
+    MAGIC: ClassVar[Dict[bytes, Tuple[str, int]]] = {
+        b"\xa1\xb2\xc3\xd4": (">", 1_000_000),
+        b"\xd4\xc3\xb2\xa1": ("<", 1_000_000),
+        b"\xa1\xb2\x3c\x4d": (">", 1_000_000_000),
+        b"\x4d\x3c\xb2\xa1": ("<", 1_000_000_000),
+    }
 
     def __init__(
         self,
@@ -2973,11 +3111,32 @@ class Capture:
         self.process: Optional[subprocess.Popen] = None
         self.error = ""
         self.used_sudo = False
-        self.truncated = False
-        self._monitor: Optional[threading.Thread] = None
+        self._reader: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._stderr_path = path.with_suffix(".tcpdump.log")
+        self._raw_path = path.with_suffix(".raw.pcap")
+        self._lock = threading.Lock()
+        #: Stats, updated by the collector thread.
+        self.stats: Dict[str, Any] = {
+            "packets_read": 0,
+            "packets_retained": 0,
+            "bytes_retained": 0,
+            "packets_dropped_budget": 0,
+            "flows": 0,
+            "unsupported": 0,
+            "linktype": None,
+            "first_ts": None,
+            "last_ts": None,
+            "started_utc": None,
+            "stopped_utc": None,
+            "policy": (
+                f"handshake+headers, first {self.STARTUP_PAYLOAD} B server / "
+                f"{self.CLIENT_PAYLOAD} B client payload per flow, all FIN/RST, "
+                f"{self.LATE_PACKETS} sampled later packets per flow"
+            ),
+        }
 
+    # -- command -----------------------------------------------------------
     def command(self) -> List[str]:
         ports = " or ".join(f"tcp port {port}" for port in self.ports)
         expr = f"host {self.radio_ip} and ({ports})"
@@ -2989,10 +3148,16 @@ class Capture:
             str(self.SNAPLEN),
             "-U",
             "-w",
-            str(self.path),
+            "-",
             expr,
         ]
 
+    def _display_command(self) -> str:
+        ports = " or ".join(f"tcp port {port}" for port in self.ports)
+        expr = f"host {self.radio_ip} and ({ports})"
+        return f"tcpdump -ni any -s {self.SNAPLEN} -U -w <compact> '{expr}'"
+
+    # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
         if not self.enabled:
             if not self.radio_ip:
@@ -3008,6 +3173,9 @@ class Capture:
             self.error = f"invalid radio address {self.radio_ip!r}"
             self.session.log(f"capture: {self.error}; continuing without it")
             return
+        if not self.ports:
+            self.error = "no ports to capture"
+            return
         argv = self.command()
         attempts: List[Tuple[List[str], bool]] = [(argv, False)]
         if os.geteuid() != 0:
@@ -3017,51 +3185,231 @@ class Capture:
                 try:
                     # argv list, no shell, validated address: no interpolation.
                     process = subprocess.Popen(  # noqa: S603
-                        command, stdout=subprocess.DEVNULL, stderr=err
+                        command,
+                        stdout=subprocess.PIPE,
+                        stderr=err,
+                        bufsize=0,
                     )
                 except OSError as exc:
                     self.error = f"{type(exc).__name__}: {_clean(str(exc), 100)}"
                     continue
             time.sleep(0.6)
-            if process.poll() is None:
+            if process.poll() is None and process.stdout is not None:
                 self.process = process
                 self.used_sudo = sudo
+                self.stats["started_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 self.session.log(
-                    f"capture: started (snaplen {self.SNAPLEN}, budget "
-                    f"{self.BUDGET_BYTES // (1024 * 1024)} MiB, sudo={sudo})"
+                    f"capture: started (snaplen {self.SNAPLEN}, retain "
+                    f"{self.RETAIN_BYTES // (1024 * 1024)} MiB, sudo={sudo})"
                 )
-                self._monitor = threading.Thread(target=self._watch, daemon=True)
-                self._monitor.start()
+                self._reader = threading.Thread(
+                    target=self._collect, args=(process.stdout,), daemon=True
+                )
+                self._reader.start()
                 return
             detail = ""
             with contextlib.suppress(OSError):
                 detail = _clean(
-                    self._stderr_path.read_text(encoding="utf-8", errors="replace")[-300:], 200
+                    self._stderr_path.read_text(encoding="utf-8", errors="replace")[-300:],
+                    200,
                 )
             self.error = f"tcpdump exited immediately (code {process.returncode}): {detail}"
+            if process.stdout is not None:
+                with contextlib.suppress(OSError):
+                    process.stdout.close()
         self.session.log(f"capture: {self.error}; continuing without it")
 
-    def _watch(self) -> None:
-        while not self._stop.wait(0.5):
-            process = self.process
-            if process is None or process.poll() is not None:
+    def _collect(self, stream: Any) -> None:
+        """Read pcap records and write the selected subset."""
+        try:
+            global_header = self._read_exact(stream, 24)
+            if len(global_header) < 24:
+                self.error = "tcpdump produced no pcap header"
                 return
+            magic = global_header[:4]
+            if magic not in self.MAGIC:
+                self.error = f"unsupported pcap magic {magic.hex()}"
+                return
+            order, divisor = self.MAGIC[magic]
+            linktype = int.from_bytes(global_header[20:24], "little" if order == "<" else "big")
+            with self._lock:
+                self.stats["linktype"] = linktype
+            flows: Dict[Any, Dict[str, Any]] = {}
+            with self._raw_path.open("wb") as out:
+                out.write(global_header)
+                while not self._stop.is_set():
+                    record_header = self._read_exact(stream, 16)
+                    if len(record_header) < 16:
+                        break
+                    incl_len = int.from_bytes(
+                        record_header[8:12], "little" if order == "<" else "big"
+                    )
+                    if incl_len > 262_144:
+                        self.error = f"implausible pcap record length {incl_len}"
+                        break
+                    payload = self._read_exact(stream, incl_len)
+                    if len(payload) < incl_len:
+                        break
+                    self.stats["packets_read"] += 1
+                    ts_sec = int.from_bytes(record_header[0:4], "little" if order == "<" else "big")
+                    ts_frac = int.from_bytes(
+                        record_header[4:8], "little" if order == "<" else "big"
+                    )
+                    timestamp = ts_sec + ts_frac / divisor
+                    with self._lock:
+                        if self.stats["first_ts"] is None:
+                            self.stats["first_ts"] = timestamp
+                        self.stats["last_ts"] = timestamp
+                    keep, flow_key = self._select(payload, linktype, flows)
+                    if not keep:
+                        continue
+                    if self.stats["bytes_retained"] + 16 + incl_len > self.RETAIN_BYTES:
+                        self.stats["packets_dropped_budget"] += 1
+                        continue
+                    out.write(record_header + payload)
+                    self.stats["packets_retained"] += 1
+                    self.stats["bytes_retained"] += 16 + incl_len
+                    if flow_key is not None:
+                        flows[flow_key]["retained"] += 1
+            with self._lock:
+                self.stats["flows"] = len(flows)
+                self.stats["stopped_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        except Exception as exc:  # noqa: BLE001 - capture must never crash the probe
+            self.error = f"{type(exc).__name__}: {_clean(str(exc), 120)}"
+        finally:
             with contextlib.suppress(OSError):
-                if self.path.stat().st_size >= self.BUDGET_BYTES:
-                    self.truncated = True
-                    self.session.log("capture: size budget reached, stopping tcpdump")
-                    with contextlib.suppress(OSError):
-                        process.send_signal(2)  # SIGINT flushes and exits
-                    return
+                stream.close()
+            with contextlib.suppress(OSError):
+                if self._raw_path.exists() and self._raw_path.stat().st_size > 24:
+                    self._raw_path.replace(self.path)
 
+    @staticmethod
+    def _read_exact(stream: Any, size: int) -> bytes:
+        chunks = b""
+        while len(chunks) < size:
+            piece = stream.read(size - len(chunks))
+            if not piece:
+                break
+            chunks += piece
+        return chunks
+
+    # -- packet parsing and selection --------------------------------------
+    @staticmethod
+    def _ipv4_tcp(payload: bytes, linktype: int) -> Optional[Dict[str, Any]]:
+        """Parse enough of an Ethernet/SLL/SLL2 frame to classify its TCP packet."""
+        offset = 0
+        if linktype == 1:  # Ethernet
+            if len(payload) < 14:
+                return None
+            ethertype = int.from_bytes(payload[12:14], "big")
+            offset = 14
+            while ethertype == 0x8100 and len(payload) >= offset + 4:
+                ethertype = int.from_bytes(payload[offset + 2 : offset + 4], "big")
+                offset += 4
+            if ethertype != 0x0800:
+                return None
+        elif linktype == 113:  # Linux cooked v1
+            if len(payload) < 16:
+                return None
+            if int.from_bytes(payload[14:16], "big") != 0x0800:
+                return None
+            offset = 16
+        elif linktype == 276:  # Linux cooked v2
+            if len(payload) < 20:
+                return None
+            if int.from_bytes(payload[0:2], "big") != 0x0800:
+                return None
+            offset = 20
+        else:
+            return None
+        if len(payload) < offset + 20:
+            return None
+        ihl = (payload[offset] & 0x0F) * 4
+        if ihl < 20 or len(payload) < offset + ihl + 20:
+            return None
+        if payload[offset + 9] != 6:  # TCP
+            return None
+        src = ".".join(str(byte) for byte in payload[offset + 12 : offset + 16])
+        dst = ".".join(str(byte) for byte in payload[offset + 16 : offset + 20])
+        tcp = offset + ihl
+        sport = int.from_bytes(payload[tcp : tcp + 2], "big")
+        dport = int.from_bytes(payload[tcp + 2 : tcp + 4], "big")
+        flags = payload[tcp + 13]
+        total_length = int.from_bytes(payload[offset + 2 : offset + 4], "big")
+        header_length = ihl + (payload[tcp + 12] >> 4) * 4
+        payload_len = max(0, total_length - header_length)
+        return {
+            "src": src,
+            "dst": dst,
+            "sport": sport,
+            "dport": dport,
+            "flags": flags,
+            "payload": payload_len,
+            "syn": bool(flags & 0x02),
+            "fin": bool(flags & 0x01),
+            "rst": bool(flags & 0x04),
+        }
+
+    def _select(
+        self, payload: bytes, linktype: int, flows: Dict[Any, Dict[str, Any]]
+    ) -> Tuple[bool, Any]:
+        packet = self._ipv4_tcp(payload, linktype)
+        if packet is None:
+            with self._lock:
+                self.stats["unsupported"] += 1
+            # Non-IPv4 or non-TCP on the filtered ports is rare; keep flags only
+            # if it is IPv6, so the file still shows the attempt.
+            return False, None
+        endpoints = tuple(
+            sorted(
+                [
+                    (packet["src"], packet["sport"]),
+                    (packet["dst"], packet["dport"]),
+                ]
+            )
+        )
+        key = endpoints
+        server_side = (self.radio_ip, packet["dport"]) not in endpoints
+        flow = flows.get(key)
+        if flow is None:
+            flow = {
+                "packets": 0,
+                "retained": 0,
+                "server_payload": 0,
+                "client_payload": 0,
+                "late": 0,
+                "seen_radio": False,
+            }
+            flows[key] = flow
+        flow["packets"] += 1
+        if self.radio_ip in (packet["src"], packet["dst"]):
+            flow["seen_radio"] = True
+        control = packet["syn"] or packet["fin"] or packet["rst"]
+        if control:
+            return True, key
+        if packet["payload"] <= 0:
+            # Bare ACKs matter for delivery/ack progress near the start only.
+            return flow["packets"] <= 24, key
+        if server_side:
+            if flow["server_payload"] < self.STARTUP_PAYLOAD:
+                flow["server_payload"] += packet["payload"]
+                return True, key
+        elif flow["client_payload"] < self.CLIENT_PAYLOAD:
+            flow["client_payload"] += packet["payload"]
+            return True, key
+        # Later steady traffic: sample a few packets per flow.
+        if flow["late"] < self.LATE_PACKETS and flow["packets"] % 64 == 0:
+            flow["late"] += 1
+            return True, key
+        return False, key
+
+    # -- shutdown ----------------------------------------------------------
     def stop(self) -> None:
         self._stop.set()
         process = self.process
-        if process is None:
-            return
-        if process.poll() is None:
+        if process is not None and process.poll() is None:
             with contextlib.suppress(OSError):
-                process.send_signal(2)
+                process.send_signal(2)  # SIGINT flushes and exits
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -3069,6 +3417,8 @@ class Capture:
                     process.terminate()
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=3)
+        if self._reader is not None:
+            self._reader.join(timeout=5)
         self.process = None
 
     def info(self) -> Dict[str, Any]:
@@ -3080,19 +3430,22 @@ class Capture:
             tail = _clean(
                 self._stderr_path.read_text(encoding="utf-8", errors="replace")[-400:], 300
             )
+        with self._lock:
+            stats = dict(self.stats)
         return {
             "enabled": self.enabled,
             "started": self.used_sudo or self.path.exists(),
             "error": self.error,
             "snaplen": self.SNAPLEN,
-            "budget_bytes": self.BUDGET_BYTES,
-            "truncated": self.truncated,
-            "sudo": self.used_sudo,
+            "retain_bytes": self.RETAIN_BYTES,
+            "hard_bytes": self.HARD_BYTES,
             "radio_ip": self.radio_ip,
             "ports": self.ports,
-            "bpf": self.command()[-1] if self.enabled else "",
+            "bpf": self._display_command() if self.enabled else "",
             "file": self.path.name if self.path.exists() else "",
             "bytes": size,
+            "mode": "streaming-selective",
+            "stats": stats,
             "tcpdump_tail": tail,
         }
 
@@ -3216,6 +3569,7 @@ def write_zip(
     trace: Dict[str, Any],
     capture_info: Dict[str, Any],
     session_meta: Dict[str, Any],
+    regenerate: bool = True,
 ) -> pathlib.Path:
     """One ordinary ZIP, atomically written, verified and size-bounded.
 
@@ -3223,28 +3577,30 @@ def write_zip(
     capture that would push the archive over the hard ceiling is omitted with a
     recorded reason instead, because a truncated pcap is worse than none.
     """
-    write_summary(session, cases, sources, backends)
-    (session.directory / "cases.json").write_text(
-        json.dumps([case.as_dict() for case in cases], indent=2, sort_keys=True) + "\n"
-    )
-    (session.directory / "sources.json").write_text(
-        json.dumps(
-            {
-                "sources": [source.summary() for source in sources.values()],
-                "backends": {
-                    name: (backend.summary() if hasattr(backend, "summary") else backend)
-                    for name, backend in backends.items()
-                },
-                "trace": trace,
-            },
-            indent=2,
-            sort_keys=True,
+    if regenerate:
+        write_summary(session, cases, sources, backends)
+        (session.directory / "cases.json").write_text(
+            json.dumps([case.as_dict() for case in cases], indent=2, sort_keys=True) + "\n"
         )
-        + "\n"
-    )
-    (session.directory / "production-trace.json").write_text(
-        json.dumps(trace, indent=2, sort_keys=True) + "\n"
-    )
+        (session.directory / "sources.json").write_text(
+            json.dumps(
+                {
+                    "sources": [source.summary() for source in sources.values()],
+                    "backends": {
+                        name: (backend.summary() if hasattr(backend, "summary") else backend)
+                        for name, backend in backends.items()
+                    },
+                    "trace": trace,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+    if regenerate or not (session.directory / "production-trace.json").exists():
+        (session.directory / "production-trace.json").write_text(
+            json.dumps(trace, indent=2, sort_keys=True) + "\n"
+        )
     (session.directory / "capture-info.json").write_text(
         json.dumps(capture_info, indent=2, sort_keys=True) + "\n"
     )
@@ -3330,7 +3686,7 @@ def write_zip(
             "limits": {
                 "target_bytes": 8 * 1024 * 1024,
                 "hard_bytes": 10 * 1024 * 1024,
-                "capture_soft_bytes": Capture.BUDGET_BYTES,
+                "capture_retain_bytes": Capture.RETAIN_BYTES,
                 "capture_hard_bytes": Capture.HARD_BYTES,
             },
         }
@@ -3380,6 +3736,7 @@ PRIMARY_ORDER = (
     "B5",
     "B8",
     "W1",
+    "B9",
     "H1",
     "H2",
     "H3",
@@ -3412,6 +3769,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8124)
     parser.add_argument("--converter-url", default=DEFAULT_CONVERTER_URL)
+    parser.add_argument(
+        "--test-target",
+        help="override the U7/H2 request target (default: the exact issue URL)",
+    )
     parser.add_argument("--upstream", default=DEFAULT_UPSTREAM)
     parser.add_argument("--radio-ip", help="only serve this client address for stream requests")
     parser.add_argument("--results-dir", default="relay-probe-results")
@@ -3583,6 +3944,7 @@ def repack(session_dir: pathlib.Path) -> pathlib.Path:
         trace=trace,
         capture_info=capture_info,
         session_meta={"repacked": True},
+        regenerate=False,
     )
     session.close()
     return archive
@@ -3764,13 +4126,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"  URL manifest: {session.directory / 'urls.txt'}")
         print(f"  Status: http://{addresses[0]}:{args.port}/status")
         if args.capture:
+            capture_ports = [
+                args.port,
+                urllib.parse.urlsplit(args.converter_url).port or 8123,
+            ]
+            for backend_obj in backends.values():
+                capture_ports.append(int(getattr(backend_obj, "port", 0) or 0))
             capture = Capture(
                 radio_ip=args.radio_ip or "",
-                ports=[
-                    args.port,
-                    args.asgi_port,
-                    urllib.parse.urlsplit(args.converter_url).port or 8123,
-                ],
+                ports=capture_ports,
                 path=session.directory / "radio.pcap",
                 session=session,
                 enabled=bool(args.radio_ip),

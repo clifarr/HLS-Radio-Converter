@@ -137,7 +137,13 @@ a change.
   server*, never as socket-accepted or played. H3 replays the whole measured
   trace. The archive targets 8 MiB with a 10 MiB hard ceiling, keeps a capture
   under a separate soft limit rather than discarding it on overshoot, and lists
-  its actual members and omissions in `manifest.json`.
+  its actual members and omissions in `manifest.json`. Packet capture is now a
+  streaming *selection*: tcpdump streams pcap to the probe, which keeps complete
+  original records for handshakes, headers, the first ~20 KiB of each direction,
+  every FIN/RST and a few sampled later packets, so every test and retry keeps
+  startup and teardown evidence instead of the budget being spent on the first
+  stream. H3 replays the full trace and records each startup body message, and
+  B9 joins the primary set as its raw counterpart.
 
 ### Fixed
 
