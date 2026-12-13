@@ -114,12 +114,26 @@ def _bare_server(probe: ModuleType, tmp_path: Path, source, *, asgi_port: int = 
     return server, session, cases
 
 
+def _all_records(session) -> List[Dict]:
+    """Every complete JSONL record; a half-written tail line is skipped."""
+    if not session.jsonl.exists():
+        return []
+    records = []
+    for line in session.jsonl.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            # The handler appends while this test reads; ignore a partial tail.
+            continue
+    return records
+
+
 def _records(session, event: str, *, timeout: float = 5.0) -> List[Dict]:
     deadline = time.monotonic() + timeout
     while True:
-        lines = session.jsonl.read_text().splitlines()
-        records = [json.loads(line) for line in lines if line.strip()]
-        matching = [record for record in records if record.get("event") == event]
+        matching = [record for record in _all_records(session) if record.get("event") == event]
         if matching or time.monotonic() > deadline:
             return matching
         time.sleep(0.02)
@@ -547,7 +561,7 @@ def test_an_unknown_target_is_a_recorded_404(probe, tmp_path, upstream):
         response = _request(port, _get("/nope.mp3"), read=200)
         thread.join(timeout=5)
         assert response.startswith(b"HTTP/1.1 404")
-        records = [json.loads(line) for line in session.jsonl.read_text().splitlines()]
+        records = _all_records(session)
         assert any(record.get("event") == "not-found" for record in records)
         assert session.counts.get("U7", 0) == 0
     finally:
@@ -1446,15 +1460,7 @@ def test_asgi_disconnect_during_burst_is_not_a_playback_attempt(probe, tmp_path)
         deadline = time.monotonic() + 8
         records: List[Dict] = []
         while time.monotonic() < deadline:
-            records = (
-                [
-                    json.loads(line)
-                    for line in session.jsonl.read_text().splitlines()
-                    if line.strip()
-                ]
-                if session.jsonl.exists()
-                else []
-            )
+            records = _all_records(session)
             if any(r.get("event") in ("asgi-aborted", "stream-end") for r in records):
                 break
             time.sleep(0.05)
