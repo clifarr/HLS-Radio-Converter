@@ -450,6 +450,9 @@ class Cursor:
     def read(self, limit: int, timeout: float) -> Optional[bytes]:
         return self.source._read_cursor(self, limit, timeout)
 
+    def close(self) -> None:
+        self.source._release(self)
+
 
 class Source:
     """A warmed, validated ring of audio shared by every case.
@@ -476,6 +479,10 @@ class Source:
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        #: Live cursors. Trimming must never overtake one: a paced listener and
+        #: a paced producer run at the same rate, so any jitter would otherwise
+        #: skip audio out of the ring and manufacture a discontinuity.
+        self._cursors: set[Cursor] = set()
         self.bytes_in = 0
         self.stripped_blocks = 0
 
@@ -533,7 +540,16 @@ class Source:
                     continue
                 with self._cond:
                     self.buffer += audio
-                    overflow = len(self.buffer) - self.max_buffer
+                    # Trim to the ring ceiling, but never past the slowest live
+                    # listener. The hard cap only exists so a wedged listener
+                    # cannot grow the process without bound.
+                    trim_to = self.base + max(0, len(self.buffer) - self.max_buffer)
+                    if self._cursors:
+                        trim_to = min(trim_to, *(c.offset for c in self._cursors))
+                    hard = self.max_buffer * 8
+                    if len(self.buffer) > hard:
+                        trim_to = max(trim_to, self.base + len(self.buffer) - hard)
+                    overflow = trim_to - self.base
                     if overflow > 0:
                         del self.buffer[:overflow]
                         self.base += overflow
@@ -567,7 +583,13 @@ class Source:
     def attach(self) -> Cursor:
         with self._cond:
             offset = frame_boundary(bytes(self.buffer)) or 0
-            return Cursor(self, self.base + offset)
+            cursor = Cursor(self, self.base + offset)
+            self._cursors.add(cursor)
+            return cursor
+
+    def _release(self, cursor: Cursor) -> None:
+        with self._cond:
+            self._cursors.discard(cursor)
 
     def _read_cursor(self, cursor: Cursor, limit: int, timeout: float) -> Optional[bytes]:
         deadline = time.monotonic() + timeout
@@ -2003,6 +2025,7 @@ class Round2Server:
                 starved_s=round(cursor.starved_seconds, 3),
                 ua_sequence=list(self.ua_sequences.get(case.case_id, [])),
             )
+            cursor.close()
             self.session.record(final, count="attempt", key=case.case_id)
             self.session.log(
                 f"[{case.case_id}] closed after {final['duration_s']}s, "
