@@ -66,6 +66,7 @@ import html
 import http.client
 import ipaddress
 import json
+import math
 import os
 import pathlib
 import shutil
@@ -587,6 +588,12 @@ class Source:
             self._cursors.add(cursor)
             return cursor
 
+    def peek(self, offset: int, size: int) -> bytes:
+        """Bytes at *offset* without moving any cursor or waiting."""
+        with self._cond:
+            start = max(offset - self.base, 0)
+            return bytes(self.buffer[start : start + size])
+
     def _release(self, cursor: Cursor) -> None:
         with self._cond:
             self._cursors.discard(cursor)
@@ -735,6 +742,10 @@ class Pacer:
 
     def charge(self, size: int) -> None:
         self._delivered += size
+
+    def rebase(self, now: float) -> None:
+        """Re-anchor so the next slice is one interval from *now*."""
+        self._start = now - self._delivered / self.rate_bps
 
     def wait(self, size: int, stopping: threading.Event) -> None:
         target = self.deadline(size)
@@ -914,6 +925,7 @@ class Case:
         split: bool = False,
         write_cap: Optional[int] = None,
         gap_ms: float = 0.0,
+        first_gap_ms: float = 0.0,
         response_delay: float = 0.0,
         body_delay: float = 0.0,
         pacing: str = "paced",
@@ -934,7 +946,10 @@ class Case:
         self.burst = burst
         self.split = split
         self.write_cap = write_cap
+        #: Delay between burst pieces, and the delay before the *first* body
+        #: write. W9 needs no first gap; W2-W5 need only a first gap.
         self.gap_ms = gap_ms
+        self.first_gap_ms = first_gap_ms
         self.response_delay = response_delay
         self.body_delay = body_delay
         self.pacing = pacing
@@ -964,6 +979,7 @@ class Case:
             "split": self.split,
             "write_cap": self.write_cap,
             "gap_ms": self.gap_ms,
+            "first_gap_ms": self.first_gap_ms,
             "response_delay_s": self.response_delay,
             "body_delay_s": self.body_delay,
             "pacing": self.pacing,
@@ -971,15 +987,58 @@ class Case:
             "tcp_nodelay": self.tcp_nodelay,
             "optional": self.optional,
             "intent": self.intent,
-            "trace": [{"at_ms": at, "bytes": size} for at, size in (self.trace or [])],
+            "trace": [
+                {"at_s": round(at, 4), "at_ms": round(at * 1000, 2), "bytes": size}
+                for at, size in (self.trace or [])
+            ],
             "port": self.port,
             "backend": self.backend,
             "note": self.note,
         }
 
 
+def validate_trace(trace: Dict[str, Any]) -> Dict[str, Any]:
+    """Reject a trace that cannot be replayed honestly.
+
+    A trace is receive-chunk data unless it says otherwise: ``socket.recv``
+    boundaries are not server application writes, so the replay is an
+    approximation and every bundle records that.
+    """
+    if not isinstance(trace, dict):
+        raise TypeError("trace must be an object")
+    header_ms = float(trace.get("request_to_headers_ms") or 0.0)
+    if not (0.0 <= header_ms <= 60_000.0):
+        raise ValueError("request_to_headers_ms is out of range")
+    writes = trace.get("writes")
+    if not isinstance(writes, list) or not writes:
+        raise ValueError("trace has no writes")
+    last = -1.0
+    total = 0
+    cleaned: List[Dict[str, Any]] = []
+    for item in writes:
+        if not isinstance(item, dict):
+            raise TypeError("trace write is not an object")
+        at = float(item["at_ms"])
+        size = int(item["bytes"])
+        if not (math.isfinite(at) and size > 0 and at >= 0):
+            raise ValueError("trace write is not finite/positive")
+        if at < last:
+            raise ValueError("trace writes are not ordered")
+        last = at
+        total += size
+        cleaned.append({"at_ms": at, "bytes": size})
+    if total > 256 * 1024:
+        raise ValueError("trace burst is larger than 256 KiB")
+    out = dict(trace)
+    out["writes"] = cleaned
+    out.setdefault("provenance", "socket-recv-chunks")
+    out.setdefault("emulated_for_reporter", True)
+    out["total_burst_bytes"] = total
+    return out
+
+
 def trace_writes(trace: Dict[str, Any]) -> List[Tuple[float, int]]:
-    """The trace's writes as (seconds from first header byte, bytes)."""
+    """The trace's writes as (seconds from the first header byte, bytes)."""
     base = float(trace.get("request_to_headers_ms") or 0.0)
     return [
         (max(0.0, (float(item["at_ms"]) - base) / 1000.0), int(item["bytes"]))
@@ -1222,7 +1281,7 @@ def build_cases(
             burst=16384,
             split=True,
             write_cap=16384,
-            gap_ms=10.0,
+            first_gap_ms=10.0,
             intent="Headers, then 16 KiB after 10 ms.",
         ),
         Case(
@@ -1232,7 +1291,7 @@ def build_cases(
             burst=16384,
             split=True,
             write_cap=16384,
-            gap_ms=25.0,
+            first_gap_ms=25.0,
             intent="Headers, then 16 KiB after 25 ms, just beyond the old RST median.",
         ),
         Case(
@@ -1242,7 +1301,7 @@ def build_cases(
             burst=16384,
             split=True,
             write_cap=16384,
-            gap_ms=100.0,
+            first_gap_ms=100.0,
             intent="Headers, then 16 KiB after 100 ms.",
         ),
         Case(
@@ -1252,7 +1311,7 @@ def build_cases(
             burst=16384,
             split=True,
             write_cap=16384,
-            gap_ms=250.0,
+            first_gap_ms=250.0,
             intent="Headers, then 16 KiB after 250 ms (round one's S9 with BBC audio).",
         ),
         Case(
@@ -1283,7 +1342,8 @@ def build_cases(
             split=True,
             write_cap=4000,
             gap_ms=10.0,
-            intent="4000-byte first write, then the rest of 16 KiB in 10 ms steps.",
+            first_gap_ms=0.0,
+            intent="4000-byte first write immediately, then 10 ms steps.",
         ),
         Case(
             "W10",
@@ -1377,6 +1437,12 @@ class Session:
         }
         self._results: Dict[str, Dict[str, Any]] = {}
         self._notes: Dict[str, str] = {}
+        #: Set by shutdown so ASGI loops stop sending without guessing.
+        self.stopping = threading.Event()
+        #: Chronological User-Agent observations, ordered by session time. The
+        #: per-case sequence is derived from these, never duplicated into every
+        #: terminal record.
+        self.ua_observations: List[Dict[str, Any]] = []
         self._write_results()
 
     def log(self, message: str) -> None:
@@ -1405,6 +1471,28 @@ class Session:
                 self.counts[name] += 1
             elif count in self.other_counts:
                 self.other_counts[count][name] += 1
+
+    def observe_ua(
+        self,
+        connection: str,
+        backend: str,
+        user_agent: str,
+        target: str,
+        case_id: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            if len(self.ua_observations) < 500:
+                self.ua_observations.append(
+                    {
+                        "connection": connection,
+                        "backend": backend,
+                        "case": case_id,
+                        "user_agent": user_agent,
+                        "target": _safe_target(target),
+                        "at": round(time.monotonic() - self.started, 3),
+                        "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    }
+                )
 
     # -- reporter outcomes -------------------------------------------------
     def set_result(
@@ -1549,7 +1637,7 @@ class Round2Server:
         self._handlers: Dict[int, Tuple[socket.socket, str]] = {}
         self._handlers_done = threading.Event()
         self._handlers_done.set()
-        self.ua_sequences: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        self._dispatch_only = False
 
     # -- lifecycle ---------------------------------------------------------
     def stop(self) -> None:
@@ -1825,6 +1913,7 @@ class Round2Server:
                 burst_bytes=len(burst),
                 burst_wanted=case.burst,
             )
+            cursor.close()
             self.session.log(f"[{case.case_id}] -> 503 ({reason})")
             self.session.record(record, count="infrastructure", key=case.case_id)
             return
@@ -1858,18 +1947,23 @@ class Round2Server:
             format=source.format,
             first_audio_sha256_16k=source.first_audio_sha256,
             buffer_offset=cursor.offset,
+            #: Hash of the bytes this connection actually starts with, not the
+            #: source's warm-up window: live audio differs between trials.
+            initial_window_sha256=__import__("hashlib")
+            .sha256(source.peek(cursor.offset, 16384))
+            .hexdigest(),
+            initial_window_bytes=len(source.peek(cursor.offset, 16384)),
         )
         record.update(
             event="stream-start", time_to_headers_ms=round((time.monotonic() - started) * 1000, 2)
         )
         self.session.record(dict(record))
-        self.ua_sequences[case.case_id].append(
-            {
-                "connection": record.get("connection"),
-                "user_agent": record.get("user_agent"),
-                "at": record["time_to_headers_ms"],
-                "version": request_version,
-            }
+        self.session.observe_ua(
+            str(record.get("connection")),
+            "raw",
+            str(record.get("user_agent")),
+            case.target,
+            case.case_id,
         )
 
         totals = ByteTotals()
@@ -1880,25 +1974,36 @@ class Round2Server:
         first_header_write: Optional[float] = None
         first_audio_write: Optional[float] = None
 
+        def milestone() -> None:
+            for value in MILESTONES:
+                key = str(value)
+                if totals.audio_accepted >= value and key not in milestones:
+                    milestones[key] = round((time.monotonic() - started) * 1000, 2)
+
         def write_audio(payload: bytes) -> None:
             nonlocal first_audio_write
             at = time.monotonic()
             if first_audio_write is None:
                 first_audio_write = (at - started) * 1000.0
-            accepted = _send_all(conn, payload)
+            entry = {
+                "at_ms": round((at - started) * 1000, 2),
+                "requested": len(payload),
+                "accepted": None,
+                "audio_cumulative": totals.audio_accepted,
+            }
+            initial_writes.append(entry)
+            try:
+                accepted = _send_all(conn, payload)
+            except SocketFailure as exc:
+                entry["accepted"] = exc.written
+                entry["failed"] = exc.reason
+                totals.record(exc.written, header_bytes=header_bytes)
+                milestone()
+                raise
+            entry["accepted"] = accepted
             totals.record(accepted, header_bytes=header_bytes)
-            initial_writes.append(
-                {
-                    "at_ms": round((at - started) * 1000, 2),
-                    "requested": len(payload),
-                    "accepted": accepted,
-                    "audio_cumulative": totals.audio_accepted,
-                }
-            )
-            for milestone in MILESTONES:
-                key = str(milestone)
-                if totals.audio_accepted >= milestone and key not in milestones:
-                    milestones[key] = round((time.monotonic() - started) * 1000, 2)
+            entry["audio_cumulative"] = totals.audio_accepted
+            milestone()
 
         try:
             if case.response_delay:
@@ -1919,11 +2024,7 @@ class Round2Server:
                         "audio_cumulative": totals.audio_accepted,
                     }
                 )
-                for milestone in MILESTONES:
-                    if totals.audio_accepted >= milestone:
-                        milestones.setdefault(
-                            str(milestone), round((time.monotonic() - started) * 1000, 2)
-                        )
+                milestone()
             else:
                 at = time.monotonic()
                 accepted = _send_all(conn, headers)
@@ -1940,6 +2041,8 @@ class Round2Server:
                 )
                 if case.body_delay:
                     self._sleep(case.body_delay)
+                if case.first_gap_ms:
+                    self._sleep(case.first_gap_ms / 1000.0)
                 remaining = memoryview(burst)
                 if case.trace:
                     headers_done = time.monotonic()
@@ -1956,15 +2059,15 @@ class Round2Server:
                     if remaining:
                         write_audio(bytes(remaining))
                 elif case.write_cap:
+                    first = True
                     while remaining:
-                        if case.gap_ms:
+                        if case.gap_ms and not first:
                             self._sleep(case.gap_ms / 1000.0)
+                        first = False
                         piece = bytes(remaining[: case.write_cap])
                         remaining = remaining[len(piece) :]
                         write_audio(piece)
                 elif remaining:
-                    if case.gap_ms:
-                        self._sleep(case.gap_ms / 1000.0)
                     write_audio(bytes(remaining))
             record.update(
                 headers_accepted=totals.headers_accepted,
@@ -2017,13 +2120,17 @@ class Round2Server:
             final.update(
                 event="stream-end",
                 terminal_reason=reason,
+                milestones_missing=[
+                    value
+                    for value in MILESTONES
+                    if str(value) not in (final.get("milestones") or {})
+                ],
                 headers_accepted=totals.headers_accepted,
                 audio_accepted=totals.audio_accepted,
                 bytes_accepted=totals.total,
                 duration_s=round(time.monotonic() - started, 3),
                 overruns=cursor.overruns,
                 starved_s=round(cursor.starved_seconds, 3),
-                ua_sequence=list(self.ua_sequences.get(case.case_id, [])),
             )
             cursor.close()
             self.session.record(final, count="attempt", key=case.case_id)
@@ -2096,6 +2203,13 @@ class Round2Server:
             if record.get("first_audio_write_ms") is None:
                 record["first_audio_write_ms"] = round((time.monotonic() - started) * 1000, 2)
             totals.record(accepted, header_bytes=header_bytes)
+            # Milestones belong to the connection, not to the burst: B0/B1 reach
+            # them here, during the paced body.
+            reached = record.setdefault("milestones", {})
+            for value in MILESTONES:
+                key = str(value)
+                if totals.audio_accepted >= value and key not in reached:
+                    reached[key] = round((time.monotonic() - started) * 1000, 2)
             pacer.charge(len(chunk))
             delivered += len(chunk)
             record.update(
@@ -2279,47 +2393,66 @@ This page never plays audio.</p>
 
 # --------------------------------------------------------------- ASGI backend
 class AsgiBackend:
-    """An isolated Uvicorn listener using the dev3 h11 adapter.
+    """An isolated Uvicorn listener using the real dev3 h11 adapter.
 
-    It serves the *same* ring buffer as the raw cases, so only the HTTP stack
-    and the write pattern differ. Nothing here touches the running service: it
-    is a separate process-local server on its own port, started and stopped by
-    this script, and it is skipped with a recorded reason when ``radioconv`` or
-    uvicorn is not importable.
+    It serves the *same* ring buffer and the *same* case registry as the raw
+    server, so only the HTTP stack and the unavoidable header/body message
+    separation differ. Nothing here touches the running service: it is a
+    separate process-local listener on its own port, started and stopped by
+    this script, and skipped with a recorded reason when ``radioconv`` or
+    uvicorn cannot be imported.
+
+    Accounting is deliberately different from the raw server. ``await send()``
+    means the body bytes were submitted to the server, not that the socket
+    accepted or delivered them; ASGI records ``body_bytes_submitted`` and never
+    claims TCP acknowledgement, reset direction or playback.
     """
 
-    #: The cases this backend serves, and the profile each mirrors.
-    PATHS = ("/bbc-converter.mp3", "/bbc-prod-group.mp3", ORIGINAL_TARGET)
+    #: Longest wait for the initial burst before answering 503.
+    BURST_DEADLINE = 5.0
+    MAX_CONNECTIONS = 12
 
     def __init__(
         self,
         *,
-        source: Source,
+        cases: List[Case],
+        sources: Dict[str, Source],
+        session: Session,
         label: str,
         bitrate_kbps: int,
         host: str,
         port: int,
-        trace: List[Tuple[float, int]],
+        backend_name: str,
         stock_h11: bool = False,
+        allow_radio: Optional[str] = None,
     ) -> None:
-        self.source = source
+        self.cases = [case for case in cases if case.backend == backend_name]
+        self.by_target = {case.target: case for case in self.cases}
+        self.sources = sources
+        self.session = session
         self.label = label
         self.bitrate_kbps = bitrate_kbps
         self.host = host
         self.port = port
-        self.trace = trace
+        self.backend_name = backend_name
         self.stock_h11 = stock_h11
+        self.allow_radio = allow_radio
         self.ready = False
         self.reason = ""
         self.error = ""
+        self.versions: Dict[str, Any] = {}
         self._server: Any = None
         self._thread: Optional[threading.Thread] = None
+        self._slots: Optional[Any] = None
+        self._counter = 0
+        self._counter_lock = threading.Lock()
 
     # -- lifecycle ---------------------------------------------------------
     def start(self, timeout: float = 15.0) -> bool:
         try:
             import uvicorn
 
+            import radioconv
             from radioconv.wire import (  # noqa: F401
                 ICY_FORMAT_LEGACY,
                 WIRE_ICY_FORMAT_SCOPE_KEY,
@@ -2330,8 +2463,18 @@ class AsgiBackend:
         except Exception as exc:  # noqa: BLE001 - reported, never raised outward
             self.reason = f"{type(exc).__name__}: {_clean(str(exc), 120)}"
             return False
-        import uvicorn
-
+        self.versions = {
+            "radioconv": getattr(radioconv, "__version__", "unknown"),
+            "radioconv_module": getattr(radioconv, "__file__", "unknown"),
+            "uvicorn": getattr(uvicorn, "__version__", "unknown"),
+            "h11": _module_version("h11"),
+            "python": sys.version.split()[0],
+            "http": "h11-stock" if self.stock_h11 else "radioconv.wire_h11.IcecastH11Protocol",
+            "server_header": False,
+            "date_header": False,
+            "lifespan": "off",
+            "access_log": False,
+        }
         app = self._build_app()
         config = uvicorn.Config(
             app,
@@ -2349,7 +2492,9 @@ class AsgiBackend:
             http=("h11" if self.stock_h11 else listener_wire_protocol()),
         )
         self._server = uvicorn.Server(config)
-        self._thread = threading.Thread(target=self._run, name="asgi-backend", daemon=True)
+        self._thread = threading.Thread(
+            target=self._run, name=f"{self.backend_name}-backend", daemon=True
+        )
         self._thread.start()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -2375,9 +2520,51 @@ class AsgiBackend:
         if self._thread is not None:
             self._thread.join(timeout=5)
 
+    def summary(self) -> Dict[str, Any]:
+        return {
+            "backend": self.backend_name,
+            "ready": self.ready,
+            "reason": self.reason,
+            "error": self.error,
+            "host": self.host,
+            "port": self.port,
+            "stock_h11": self.stock_h11,
+            "versions": self.versions,
+            "cases": [case.case_id for case in self.cases],
+        }
+
     # -- app ---------------------------------------------------------------
     def _build_app(self) -> Any:
         backend = self
+
+        async def app(scope: Dict[str, Any], receive: Any, send: Any) -> None:
+            if scope["type"] != "http":
+                return
+            await backend._handle(scope, receive, send)
+
+        return app
+
+    def _next_connection_id(self, peer: str) -> str:
+        with self._counter_lock:
+            self._counter += 1
+            return f"{peer}#asgi{self._counter}"
+
+    def _dispatch(self, target: str) -> Tuple[Optional[Case], str]:
+        exact = self.by_target.get(target)
+        if exact is not None:
+            return exact, "exact"
+        decoded = urllib.parse.unquote(target)
+        if decoded != target and decoded in self.by_target:
+            return self.by_target[decoded], "decoded-equivalent"
+        return None, "unknown"
+
+    async def _handle(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        import asyncio
+
+        if self._slots is None:
+            self._slots = asyncio.Semaphore(self.MAX_CONNECTIONS)
+        # The dev3 adapter reads these scope keys to emit the HTTP/1.0 status
+        # line and the no-space icy-* form. Without them h11 would answer 1.1.
         from radioconv.wire import (
             ICY_FORMAT_LEGACY,
             WIRE_ICY_FORMAT_SCOPE_KEY,
@@ -2385,104 +2572,369 @@ class AsgiBackend:
             WIRE_PROFILE_SCOPE_KEY,
         )
 
-        def header_pairs() -> List[Tuple[bytes, bytes]]:
-            return [
-                (b"date", http_date().encode()),
-                (b"Server", f"HLS-Radio-Converter/{probe_version()}".encode()),
-                (b"Content-Type", b"audio/mpeg"),
-                (b"Cache-Control", b"no-cache, no-store"),
-                (b"Expires", b"Mon, 26 Jul 1997 05:00:00 GMT"),
-                (b"Pragma", b"no-cache"),
-                (b"icy-name", backend.label.encode("latin-1", "replace")),
-                (b"icy-description", b"HLS Radio Converter"),
-                (b"icy-url", b"https://github.com/clifarr/HLS-Radio-Converter"),
-                (b"icy-genre", b"Various"),
-                (b"icy-pub", b"0"),
-                (b"icy-br", str(backend.bitrate_kbps).encode()),
-                (b"Connection", b"close"),
-            ]
-
-        async def app(scope: Dict[str, Any], receive: Any, send: Any) -> None:
-            if scope["type"] != "http":
-                return
-            import asyncio
-
+        if not self.stock_h11:
             scope[WIRE_PROFILE_SCOPE_KEY] = WIRE_PROFILE_ICECAST
             scope[WIRE_ICY_FORMAT_SCOPE_KEY] = ICY_FORMAT_LEGACY
-            raw_path = scope.get("raw_path") or b""
-            path = raw_path.decode("latin-1") if raw_path else scope.get("path", "")
-            query = (scope.get("query_string") or b"").decode("latin-1")
-            target = path + ("?" + query if query else "")
-            if target not in backend.PATHS:
-                body = b"unknown target\n"
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 404,
-                        "headers": [
-                            (b"Content-Type", b"text/plain"),
-                            (b"Content-Length", str(len(body)).encode()),
-                            (b"Connection", b"close"),
-                        ],
-                    }
+        peer_ip = str((scope.get("client") or ("?", 0))[0])
+        connection_id = self._next_connection_id(peer_ip)
+        method = str(scope.get("method", "GET")).upper()
+        version = "1.1" if scope.get("http_version") == "1.1" else "1.0"
+        raw_path = (scope.get("raw_path") or b"").decode("latin-1")
+        query = (scope.get("query_string") or b"").decode("latin-1")
+        target = raw_path + ("?" + query if query else "")
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in (scope.get("headers") or [])
+        }
+        record: Dict[str, Any] = {
+            "event": "asgi-request",
+            "backend": self.backend_name,
+            "transport": "asgi",
+            "connection": connection_id,
+            "peer": peer_ip,
+            "method": method,
+            "http_version": version,
+            "raw_target": _safe_target(target),
+            "raw_target_bytes": len(target.encode("latin-1", "replace")),
+            "raw_target_sha256": __import__("hashlib")
+            .sha256(target.encode("latin-1", "replace"))
+            .hexdigest()[:16],
+            "user_agent": _clean(headers.get("user-agent", ""), 48),
+            "request_headers": {
+                key: _clean(headers[key], 80)
+                for key in ("accept", "host", "connection", "range", "icy-metadata", "pragma")
+                if key in headers
+            },
+            "request_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        resolved, _ = self._dispatch(target)
+        self.session.observe_ua(
+            connection_id,
+            self.backend_name,
+            str(record["user_agent"]),
+            target,
+            resolved.case_id if resolved else None,
+        )
+        case, classification = self._dispatch(target)
+        record["target_classification"] = classification
+        record["case"] = case.case_id if case else None
+        if case is None:
+            await self._plain(send, 404, b"unknown target; see /urls.txt\n", record, "not-found")
+            return
+        if self.allow_radio and peer_ip != self.allow_radio:
+            await self._plain(send, 403, b"", record, "refused")
+            return
+        status = case_status(case, self.sources, {self.backend_name: self})
+        if method == "HEAD":
+            if not status.available:
+                await self._plain(
+                    send,
+                    503,
+                    f"case unavailable: {status.reason}\n".encode(),
+                    record,
+                    "head-unavailable",
+                    count="preflight",
                 )
-                await send({"type": "http.response.body", "body": body, "more_body": False})
                 return
             await send(
                 {
                     "type": "http.response.start",
                     "status": 200,
-                    "headers": header_pairs(),
+                    "headers": [*self._header_pairs(case), (b"Content-Length", b"0")],
                 }
             )
-            loop = asyncio.get_event_loop()
-            cursor = backend.source.attach()
-            burst = b""
-            while len(burst) < 16384:
-                chunk = await loop.run_in_executor(None, cursor.read, 16384 - len(burst), 2.0)
-                if chunk is None:
-                    break
-                burst += chunk
-            if target == "/bbc-prod-group.mp3":
-                # Production grouping: several small body messages, then pacing.
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            record["event"] = "head"
+            self.session.record(record, count="preflight", key=case.case_id)
+            return
+        if method != "GET":
+            await self._plain(send, 405, b"", record, "method-not-allowed")
+            return
+        if not status.available:
+            await self._plain(
+                send,
+                503,
+                f"case unavailable: {status.reason}\n".encode(),
+                record,
+                "unavailable",
+                count="infrastructure",
+            )
+            return
+        async with self._slots:
+            await self._serve(case, scope, receive, send, record)
+
+    async def _plain(
+        self,
+        send: Any,
+        status: int,
+        body: bytes,
+        record: Dict[str, Any],
+        event: str,
+        *,
+        count: str = "infrastructure",
+    ) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"Content-Type", b"text/plain"),
+                    (b"Content-Length", str(len(body)).encode()),
+                    (b"Connection", b"close"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+        record["event"] = event
+        self.session.record(record, count=count, key=record.get("case") or event)
+
+    def _header_pairs(self, case: Case) -> List[Tuple[bytes, bytes]]:
+        source = self.sources[case.source]
+        if case.profile == "upstream" and source.meta.get("headers"):
+            pairs: List[Tuple[bytes, bytes]] = []
+            for name, value in source.meta["headers"]:
+                lower = name.lower()
+                if lower in _UPSTREAM_DROP:
+                    continue
+                if lower == "date":
+                    continue
+                if lower == "content-type":
+                    pairs.append((b"Content-Type", b"audio/mpeg"))
+                    continue
+                pairs.append(
+                    (name.encode("latin-1", "replace"), value.encode("latin-1", "replace"))
+                )
+            pairs.insert(0, (b"date", http_date().encode()))
+            pairs.append((b"Connection", b"close"))
+            return pairs
+        return [
+            (b"date", http_date().encode()),
+            (b"Server", f"HLS-Radio-Converter/{probe_version()}".encode()),
+            (b"Content-Type", b"audio/mpeg"),
+            (b"Cache-Control", b"no-cache, no-store"),
+            (b"Expires", b"Mon, 26 Jul 1997 05:00:00 GMT"),
+            (b"Pragma", b"no-cache"),
+            (b"icy-name", self.label.encode("latin-1", "replace")),
+            (b"icy-description", b"HLS Radio Converter"),
+            (b"icy-url", b"https://github.com/clifarr/HLS-Radio-Converter"),
+            (b"icy-genre", b"Various"),
+            (b"icy-pub", b"0"),
+            (b"icy-br", str(self.bitrate_kbps).encode()),
+            (b"Connection", b"close"),
+        ]
+
+    async def _collect(self, cursor: Cursor, wanted: int, deadline: float) -> Tuple[bytes, bool]:
+        """Collect the initial burst with a finite deadline, cancellation-aware."""
+        import asyncio
+
+        loop = asyncio.get_event_loop()
+        data = b""
+        end = time.monotonic() + deadline
+        while len(data) < wanted and time.monotonic() < end:
+            chunk = await loop.run_in_executor(None, cursor.read, wanted - len(data), 0.25)
+            if chunk is None:
+                break
+            data += chunk
+        return data, len(data) >= wanted
+
+    async def _serve(
+        self,
+        case: Case,
+        scope: Dict[str, Any],
+        receive: Any,
+        send: Any,
+        record: Dict[str, Any],
+    ) -> None:
+        import asyncio
+
+        loop = asyncio.get_event_loop()
+        source = self.sources[case.source]
+        started = time.monotonic()
+        cursor = source.attach()
+        terminal: Dict[str, Any] = {}
+        reason = "internal-error"
+        body_bytes = 0
+        body_messages = 0
+        milestones: Dict[str, float] = {}
+        disconnect = asyncio.Event()
+        watcher: Optional[Any] = None
+        try:
+            wanted = sum(size for _, size in case.trace) if case.trace else case.burst
+            burst, complete = await self._collect(cursor, wanted, self.BURST_DEADLINE)
+            if not complete:
+                terminal = {
+                    "reason": "insufficient-audio",
+                    "burst_bytes": len(burst),
+                    "burst_wanted": wanted,
+                }
+                reason = "insufficient-audio"
+                await self._plain(
+                    send,
+                    503,
+                    b"insufficient source audio for a baseline trial\n",
+                    record,
+                    "insufficient-audio",
+                    count="infrastructure",
+                )
+                return
+            rate_bps = 16000
+            measured = source.format.get("bitrate_kbps")
+            if isinstance(measured, int) and measured > 0:
+                rate_bps = measured * 1000 // 8
+            slice_seconds = 0.25 if case.pacing == "paced250" else case.slice_seconds
+            record.update(
+                case=case.case_id,
+                group=case.group,
+                target=case.target,
+                source=case.source,
+                profile=case.profile,
+                burst_wanted=wanted,
+                burst_bytes=len(burst),
+                initial_window_sha256=__import__("hashlib")
+                .sha256(source.peek(cursor.offset, 16384))
+                .hexdigest(),
+                initial_window_bytes=len(source.peek(cursor.offset, 16384)),
+                buffer_offset=cursor.offset,
+                pacing=case.pacing,
+                slice_seconds=slice_seconds,
+                rate_bps=rate_bps,
+                format=source.format,
+                intended_headers=[
+                    (name.decode("latin-1"), value.decode("latin-1"))
+                    for name, value in self._header_pairs(case)
+                ],
+                framing="close-delimited (adapter)",
+                event="stream-start",
+                time_to_headers_ms=round((time.monotonic() - started) * 1000, 2),
+            )
+            self.session.record(dict(record))
+
+            async def watch_disconnect() -> None:
+                while True:
+                    message = await receive()
+                    if message["type"] == "http.disconnect":
+                        disconnect.set()
+                        return
+
+            watcher = asyncio.create_task(watch_disconnect())
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": self._header_pairs(case),
+                }
+            )
+            record["first_header_send_ms"] = round((time.monotonic() - started) * 1000, 2)
+
+            def milestone() -> None:
+                for value in MILESTONES:
+                    key = str(value)
+                    if body_bytes >= value and key not in milestones:
+                        milestones[key] = round((time.monotonic() - started) * 1000, 2)
+
+            async def body(payload: bytes) -> None:
+                nonlocal body_bytes, body_messages
+                await send({"type": "http.response.body", "body": payload, "more_body": True})
+                body_bytes += len(payload)
+                body_messages += 1
+                if "first_body_send_ms" not in record:
+                    record["first_body_send_ms"] = round((time.monotonic() - started) * 1000, 2)
+                milestone()
+
+            if case.trace:
+                # Replay every trace group, including the part beyond 16 KiB.
                 remaining = memoryview(burst)
-                started = loop.time()
-                for delay, size in backend.trace:
-                    wait = started + delay - loop.time()
-                    if wait > 0:
-                        await asyncio.sleep(wait)
+                trace_started = time.monotonic()
+                for delay, size in case.trace:
+                    if disconnect.is_set():
+                        reason = "asgi-disconnect"
+                        break
+                    wait = trace_started + delay - time.monotonic()
+                    while wait > 0 and not disconnect.is_set():
+                        await asyncio.sleep(min(wait, 0.05))
+                        wait = trace_started + delay - time.monotonic()
+                    if disconnect.is_set():
+                        reason = "asgi-disconnect"
+                        break
                     piece = bytes(remaining[: min(size, len(remaining))])
                     remaining = remaining[len(piece) :]
                     if piece:
-                        await send({"type": "http.response.body", "body": piece, "more_body": True})
-                if remaining:
-                    await send(
-                        {"type": "http.response.body", "body": bytes(remaining), "more_body": True}
-                    )
-            else:
-                await send({"type": "http.response.body", "body": burst, "more_body": True})
-            while True:
-                chunk = await loop.run_in_executor(None, cursor.read, 3200, 10.0)
-                if chunk is None:
-                    break
-                if not chunk:
-                    continue
-                await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                await asyncio.sleep(0.2)
+                        await body(piece)
+                if remaining and not disconnect.is_set():
+                    await body(bytes(remaining))
+            elif burst:
+                await body(burst)
+            if reason != "asgi-disconnect":
+                pacer = Pacer(rate_bps, slice_seconds=slice_seconds)
+                pacer.begin()
+                rebases = 0
+                while not disconnect.is_set() and not self.session.stopping.is_set():
+                    chunk = await loop.run_in_executor(None, cursor.read, pacer.slice_bytes, 0.25)
+                    if chunk is None:
+                        reason = "source-ended"
+                        break
+                    if not chunk:
+                        continue
+                    target = pacer.deadline(len(chunk))
+                    while True:
+                        now = time.monotonic()
+                        if now >= target or disconnect.is_set():
+                            break
+                        await asyncio.sleep(min(target - now, 0.05))
+                    if disconnect.is_set():
+                        reason = "asgi-disconnect"
+                        break
+                    if time.monotonic() - target > Pacer.MAX_LAG:
+                        pacer.rebase(time.monotonic())
+                        rebases += 1
+                    await body(chunk)
+                    pacer.charge(len(chunk))
+                    record["pacer_rebases"] = rebases
+                    record["audio_delivered"] = body_bytes - len(burst)
+                if reason == "internal-error":
+                    reason = "server-stopping" if self.session.stopping.is_set() else "source-ended"
             await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except asyncio.CancelledError:
+            reason = "asgi-cancelled"
+            raise
+        except Exception as exc:  # noqa: BLE001 - recorded, never raised outward
+            reason = "internal-error"
+            terminal.update({"exception": type(exc).__name__, "message": _clean(str(exc), 120)})
+            self.session.log(f"[{case.case_id}] ASGI error: {type(exc).__name__}: {exc}")
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                with contextlib.suppress(BaseException):
+                    await watcher
+            cursor.close()
+            final = dict(record)
+            final.update(terminal)
+            final.update(
+                event="stream-end",
+                terminal_reason=reason,
+                body_messages=body_messages,
+                body_bytes_submitted=body_bytes,
+                milestones=milestones,
+                milestones_missing=[value for value in MILESTONES if str(value) not in milestones],
+                duration_s=round(time.monotonic() - started, 3),
+                overruns=cursor.overruns,
+                starved_s=round(cursor.starved_seconds, 3),
+                disconnect_detected=disconnect.is_set(),
+                accounting="ASGI body bytes submitted, not socket-accepted",
+            )
+            self.session.record(final, count="attempt", key=case.case_id)
+            self.session.log(
+                f"[{case.case_id}] ASGI closed after {final['duration_s']}s, "
+                f"{body_bytes // 1024} KiB submitted: {reason}"
+            )
 
-        return app
 
-    def summary(self) -> Dict[str, Any]:
-        return {
-            "ready": self.ready,
-            "reason": self.reason,
-            "error": self.error,
-            "host": self.host,
-            "port": self.port,
-            "stock_h11": self.stock_h11,
-            "paths": list(self.PATHS),
-        }
+def _module_version(name: str) -> str:
+    try:
+        module = __import__(name)
+    except Exception:  # noqa: BLE001
+        return "unavailable"
+    return str(getattr(module, "__version__", "unknown"))
 
 
 # -------------------------------------------------------------------- capture
@@ -2497,7 +2949,12 @@ class Capture:
 
     #: Compact by design: headers and early audio, not whole payloads.
     SNAPLEN = 1024
-    BUDGET_BYTES = 6 * 1024 * 1024
+    #: Soft stop for tcpdump, well below the hard ZIP ceiling, so a slight
+    #: overshoot still fits and the capture is never discarded for size alone.
+    BUDGET_BYTES = 5 * 1024 * 1024
+    #: A capture larger than this cannot be attached sensibly; it is omitted
+    #: with a recorded reason rather than silently truncated mid-record.
+    HARD_BYTES = 9 * 1024 * 1024
 
     def __init__(
         self,
@@ -2538,6 +2995,8 @@ class Capture:
 
     def start(self) -> None:
         if not self.enabled:
+            if not self.radio_ip:
+                self.error = "no --radio-ip supplied, so capture was not started"
             return
         if shutil.which("tcpdump") is None:
             self.error = "tcpdump is not installed"
@@ -2649,11 +3108,16 @@ def write_summary(
     summary_json = session.directory / "summary.json"
     records: List[Dict[str, Any]] = []
     with contextlib.suppress(OSError):
-        records = [
-            json.loads(line)
-            for line in session.jsonl.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        for line in session.jsonl.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                # A killed process can leave a half-written final line; keep
+                # every earlier record rather than losing the session.
+                continue
+    observations = list(session.ua_observations)
     per_case: Dict[str, Any] = {}
     for case in cases:
         attempts = [
@@ -2668,10 +3132,42 @@ def write_summary(
             "available": status.available,
             "unavailable_reason": "" if status.available else status.reason,
             "attempts": len(attempts),
+            "attempts_by_backend": dict(
+                collections.Counter(str(a.get("backend", "raw")) for a in attempts)
+            ),
             "terminal_reasons": [attempt.get("terminal_reason") for attempt in attempts],
-            "first_audio_ms": [attempt.get("first_audio_write_ms") for attempt in attempts],
-            "bytes_accepted": [attempt.get("bytes_accepted") for attempt in attempts],
-            "ua_sequence": [attempt.get("ua_sequence") for attempt in attempts],
+            # Raw records count socket-accepted bytes and first audio writes;
+            # ASGI records submitted body bytes and first body sends. They are
+            # exposed under distinct keys rather than averaged together.
+            "first_audio_ms": [
+                attempt.get("first_audio_write_ms")
+                if attempt.get("backend", "raw") == "raw"
+                else attempt.get("first_body_send_ms")
+                for attempt in attempts
+            ],
+            "bytes_accepted": [
+                attempt.get("bytes_accepted")
+                for attempt in attempts
+                if attempt.get("backend", "raw") == "raw"
+            ],
+            "body_bytes_submitted": [
+                attempt.get("body_bytes_submitted")
+                for attempt in attempts
+                if attempt.get("backend", "raw") != "raw"
+            ],
+            # Chronological, derived once from session observations. A
+            # connection is identified by its ID, never by per-request elapsed
+            # time.
+            "ua_sequence": [
+                {
+                    "connection": item["connection"],
+                    "user_agent": item["user_agent"],
+                    "at": item["at"],
+                    "backend": item["backend"],
+                }
+                for item in observations
+                if item.get("case") == case.case_id
+            ][:20],
         }
     data = {
         "session": str(session.directory),
@@ -2721,14 +3217,17 @@ def write_zip(
     capture_info: Dict[str, Any],
     session_meta: Dict[str, Any],
 ) -> pathlib.Path:
-    """One ordinary ZIP, atomically written and verified."""
+    """One ordinary ZIP, atomically written, verified and size-bounded.
+
+    Text diagnostics and the reporter's outcomes are never dropped for size; a
+    capture that would push the archive over the hard ceiling is omitted with a
+    recorded reason instead, because a truncated pcap is worse than none.
+    """
     write_summary(session, cases, sources, backends)
-    cases_path = session.directory / "cases.json"
-    cases_path.write_text(
+    (session.directory / "cases.json").write_text(
         json.dumps([case.as_dict() for case in cases], indent=2, sort_keys=True) + "\n"
     )
-    sources_path = session.directory / "sources.json"
-    sources_path.write_text(
+    (session.directory / "sources.json").write_text(
         json.dumps(
             {
                 "sources": [source.summary() for source in sources.values()],
@@ -2743,14 +3242,19 @@ def write_zip(
         )
         + "\n"
     )
-    trace_path = session.directory / "production-trace.json"
-    trace_path.write_text(json.dumps(trace, indent=2, sort_keys=True) + "\n")
-    capture_path = session.directory / "capture-info.json"
-    capture_path.write_text(json.dumps(capture_info, indent=2, sort_keys=True) + "\n")
+    (session.directory / "production-trace.json").write_text(
+        json.dumps(trace, indent=2, sort_keys=True) + "\n"
+    )
+    (session.directory / "capture-info.json").write_text(
+        json.dumps(capture_info, indent=2, sort_keys=True) + "\n"
+    )
     urls_path = session.directory / "urls.txt"
     if not urls_path.exists():
         urls_path.write_text("URL manifest unavailable\n")
 
+    # A session with no requests (every source failed) still needs the file so
+    # the bundle is structurally complete.
+    (session.directory / "attempts.jsonl").touch()
     required = [
         "attempts.jsonl",
         "console.log",
@@ -2763,65 +3267,104 @@ def write_zip(
         "results.txt",
         "production-trace.json",
         "capture-info.json",
+        "README.txt",
     ]
-    optional_capture = sorted(session.directory.glob("radio*.pcap"))
     readme = session.directory / "README.txt"
     readme.write_text(
         "relay-probe round 2 results\n"
         "==========================\n\n"
         "Start with summary.txt, then results.json (what the reporter heard).\n"
         "attempts.jsonl is the per-connection evidence: raw request target,\n"
-        "response header block, write timings, accepted byte counts and terminal\n"
-        "reason. sources.json records the validated audio and the ASGI backend.\n"
-        "production-trace.json is the startup timing this probe emulated; it was\n"
-        "measured on the maintainer's machine, not on this Pi.\n\n"
-        "Byte counts are accepted by the local socket, not TCP acknowledgements,\n"
-        "and not proof of playback. A packet capture, when present, may contain\n"
-        "IP addresses, public URLs and audio fragments.\n\n"
+        "response header block, write timings, byte counts and terminal reason.\n"
+        "Raw records count bytes accepted by the local socket; ASGI records count\n"
+        "body bytes submitted to the server. Neither is a TCP acknowledgement,\n"
+        "and neither proves that the radio decoded or played anything.\n\n"
+        "sources.json records the validated audio, the ASGI versions and the\n"
+        "production trace this probe emulated (measured on the maintainer's\n"
+        "machine, not on this Pi). A packet capture may contain IP addresses,\n"
+        "public URLs and audio fragments.\n\n"
         "Caveats:\n"
-        "  * Different case paths, live audio and timestamps remain confounds.\n"
-        "  * Cases marked unavailable in cases.json were never served; a 503 for\n"
-        "    them is an infrastructure result, not a radio result.\n"
-        "  * The ASGI cases use a synthetic app on a separate port; the port\n"
-        "    difference itself is an acknowledged confound.\n"
+        "  * Different paths, live audio and timestamps remain confounds.\n"
+        "  * Cases marked unavailable were never served; a 503 for them is an\n"
+        "    infrastructure result, not a radio result.\n"
+        "  * The ASGI cases use a synthetic app on separate ports; the port and\n"
+        "    header/body-message differences are acknowledged confounds.\n"
+        "  * H4 uses stock h11 and may differ in status line and framing.\n"
     )
-    manifest = {
-        "session": session.directory.name,
-        "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "revision": probe_revision(),
-        "version": probe_version(),
-        "version_source": probe_version_source(),
-        "platform": sys.platform,
-        "python": sys.version.split()[0],
-        "options": session_meta,
-        "files": {},
-        "capture": capture_info,
-        "omitted": [],
-    }
-    members = [*required, "README.txt"]
-    for name in members:
-        path = session.directory / name
-        if path.exists():
-            manifest["files"][name] = path.stat().st_size
+
+    members = [name for name in required if (session.directory / name).exists()]
+    omitted: List[Dict[str, Any]] = []
+    captures = sorted(session.directory.glob("radio*.pcap"))
+    for pcap in captures:
+        size = pcap.stat().st_size
+        if size <= Capture.HARD_BYTES:
+            members.append(pcap.name)
+        else:
+            omitted.append(
+                {
+                    "file": pcap.name,
+                    "reason": "larger than the hard capture ceiling",
+                    "bytes": size,
+                }
+            )
     archive = session.directory / "relay-probe-round2-results.zip"
     temp = archive.with_suffix(".zip.tmp")
-    for pcap in optional_capture:
-        if pcap.stat().st_size <= Capture.BUDGET_BYTES:
-            members.append(pcap.name)
-            manifest["files"][pcap.name] = pcap.stat().st_size
-        else:
-            manifest["omitted"].append(
-                {"file": pcap.name, "reason": "larger than the capture budget"}
-            )
-    with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-        for name in members:
-            path = session.directory / name
-            if path.exists() and path.is_file():
-                bundle.write(path, arcname=name)
-        bundle.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+    def build(selected: List[str]) -> Dict[str, Any]:
+        manifest: Dict[str, Any] = {
+            "session": session.directory.name,
+            "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "revision": probe_revision(),
+            "version": probe_version(),
+            "version_source": probe_version_source(),
+            "platform": sys.platform,
+            "python": sys.version.split()[0],
+            "options": session_meta,
+            "files": {
+                name: (session.directory / name).stat().st_size
+                for name in selected
+                if (session.directory / name).exists()
+            },
+            "capture": capture_info,
+            "omitted": list(omitted),
+            "limits": {
+                "target_bytes": 8 * 1024 * 1024,
+                "hard_bytes": 10 * 1024 * 1024,
+                "capture_soft_bytes": Capture.BUDGET_BYTES,
+                "capture_hard_bytes": Capture.HARD_BYTES,
+            },
+        }
+        # The inventory includes the manifest itself, at its exact written size.
+        payload = json.dumps(manifest, indent=2, sort_keys=True).encode() + b"\n"
+        manifest["files"]["manifest.json"] = len(payload)
+        payload = json.dumps(manifest, indent=2, sort_keys=True).encode() + b"\n"
+        manifest["files"]["manifest.json"] = len(payload)
+        payload = json.dumps(manifest, indent=2, sort_keys=True).encode() + b"\n"
+        with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            for name in selected:
+                path = session.directory / name
+                if path.exists() and path.is_file():
+                    bundle.write(path, arcname=name)
+            bundle.writestr("manifest.json", payload)
+        return manifest
+
+    build(members)
+    if temp.stat().st_size > 10 * 1024 * 1024 and any(name.endswith(".pcap") for name in members):
+        # Retry without the capture rather than shipping an unuploadable file.
+        dropped = [name for name in members if name.endswith(".pcap")]
+        members = [name for name in members if not name.endswith(".pcap")]
+        omitted.extend(
+            {"file": name, "reason": "archive would exceed the hard size ceiling"}
+            for name in dropped
+        )
+        build(members)
     with zipfile.ZipFile(temp) as check:
         if check.testzip() is not None:
             raise RuntimeError("the archive failed its own integrity check")
+        present = set(check.namelist())
+    missing = [name for name in required if name not in present]
+    if missing:
+        raise RuntimeError(f"archive is missing required members: {', '.join(missing)}")
     temp.replace(archive)
     return archive
 
@@ -2874,7 +3417,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--results-dir", default="relay-probe-results")
     parser.add_argument("--capture", action="store_true", help="start a bounded tcpdump child")
     parser.add_argument("--asgi-port", type=int, default=8125, help="0 disables the ASGI group")
-    parser.add_argument("--label", default="BBC Radio Newcastle")
+    parser.add_argument("--label", default="Probe Relay")
     parser.add_argument("--bitrate", type=int, default=128)
     parser.add_argument("--prebuffer", type=int, default=128 * 1024)
     parser.add_argument("--max-buffer", type=int, default=512 * 1024)
@@ -2892,69 +3435,104 @@ def build_parser() -> argparse.ArgumentParser:
 
 def load_trace(path: Optional[str]) -> Dict[str, Any]:
     if not path:
-        return dict(DEFAULT_PRODUCTION_TRACE)
+        return validate_trace(dict(DEFAULT_PRODUCTION_TRACE))
     data = json.loads(pathlib.Path(path).expanduser().read_text())
     data.setdefault("measured_on", "unknown")
     data.setdefault("emulated_for_reporter", True)
-    return data
+    data.setdefault("provenance", "socket-recv-chunks")
+    return validate_trace(data)
 
 
 def measure_production(
     url: str, *, version: str = "HTTP/1.0", agent: str = "FSL IR2.11"
 ) -> Dict[str, Any]:
-    """Measure the real converter's startup delivery on the wire.
+    """Measure the local converter's startup delivery as *received* chunks.
 
-    This is development evidence, not something the reporter runs: it opens one
-    local TCP connection, records when each application write arrives, and
-    returns a trace that the B9/B10/W10 cases replay.
+    This is development evidence, not something the reporter runs. ``recv``
+    boundaries are not guaranteed server application-write boundaries - the
+    kernel may split or coalesce them - so the result is labelled as receive
+    chunks and replayed as an approximation, never as an exact reproduction of
+    the Uvicorn transport.
     """
     parts = urllib.parse.urlsplit(url)
     target = parts.path + ("?" + parts.query if parts.query else "")
+    headers = [f"GET {target} {version}", f"User-Agent: {agent}", "Accept: */*"]
+    if version.endswith("1.1"):
+        headers.append(f"Host: {parts.hostname}:{parts.port or 80}")
+        headers.append("Connection: close")
+    headers += ["", ""]
     sock = socket.create_connection((parts.hostname or "127.0.0.1", parts.port or 80), timeout=10)
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    started = time.monotonic()
-    sock.sendall(f"GET {target} {version}\r\nUser-Agent: {agent}\r\nAccept: */*\r\n\r\n".encode())
-    sock.settimeout(10)
-    head = b""
-    header_at = None
-    writes: List[Dict[str, Any]] = []
-    cumulative = {str(mark): None for mark in MILESTONES}
-    audio_seen = 0
-    while time.monotonic() - started < 3.0:
-        chunk = sock.recv(65536)
-        if not chunk:
-            break
-        at = (time.monotonic() - started) * 1000.0
-        if header_at is None:
-            head += chunk
-            if b"\r\n\r\n" in head:
-                header_at = at
-                body = head.split(b"\r\n\r\n", 1)[1]
-                if body:
-                    audio_seen += len(body)
-                    writes.append({"at_ms": round(at, 1), "bytes": len(body)})
-        else:
-            audio_seen += len(chunk)
-            writes.append({"at_ms": round(at, 1), "bytes": len(chunk)})
-        for mark in MILESTONES:
-            if audio_seen >= mark and cumulative[str(mark)] is None:
-                cumulative[str(mark)] = round(at, 1)
-        if audio_seen >= 24000 and len(writes) >= 9:
-            break
-    sock.close()
-    return {
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        started = time.monotonic()
+        sock.sendall("\r\n".join(headers).encode())
+        sock.settimeout(10)
+        head = b""
+        header_at: Optional[float] = None
+        status_line = ""
+        writes: List[Dict[str, Any]] = []
+        cumulative: Dict[str, Optional[float]] = {str(mark): None for mark in MILESTONES}
+        audio_seen = 0
+        first_audio = b""
+        while time.monotonic() - started < 5.0:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            at = (time.monotonic() - started) * 1000.0
+            if header_at is None:
+                head += chunk
+                if b"\r\n\r\n" in head:
+                    header_at = at
+                    status_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+                    body = head.split(b"\r\n\r\n", 1)[1]
+                    if body:
+                        audio_seen += len(body)
+                        first_audio += body
+                        writes.append({"at_ms": round(at, 1), "bytes": len(body)})
+            else:
+                audio_seen += len(chunk)
+                first_audio += chunk
+                writes.append({"at_ms": round(at, 1), "bytes": len(chunk)})
+            for mark in MILESTONES:
+                if audio_seen >= mark and cumulative[str(mark)] is None:
+                    cumulative[str(mark)] = round(at, 1)
+            if audio_seen >= 24000 and len(writes) >= 9:
+                break
+    finally:
+        sock.close()
+    if header_at is None:
+        raise RuntimeError("no response headers arrived from the converter")
+    if not status_line.startswith("HTTP/"):
+        raise RuntimeError(f"unexpected status line: {status_line!r}")
+    if not first_audio:
+        raise RuntimeError("the converter sent no audio")
+    info = describe_stream(first_audio)
+    if not info.get("ok"):
+        raise RuntimeError(
+            "the converter response is not consecutive MPEG audio: "
+            + "; ".join(info.get("errors") or ["unknown"])
+        )
+    trace = {
         "measured_on": datetime.date.today().isoformat(),
         "measured_by": "maintainer",
         "platform": f"{sys.platform} {sys.version.split()[0]}",
         "source": redact_url(url),
         "emulated_for_reporter": True,
-        "request_to_headers_ms": round(header_at, 1) if header_at else None,
-        "header_bytes": len(head.split(b"\r\n\r\n")[0]) + 4 if header_at else None,
+        "provenance": "socket-recv-chunks",
+        "client": {"version": version, "user_agent": agent},
+        "status_line": status_line,
+        "format": info,
+        "request_to_headers_ms": round(header_at, 1),
+        "header_bytes": len(head.split(b"\r\n\r\n")[0]) + 4,
         "writes": writes,
         "cumulative_audio": {int(k): v for k, v in cumulative.items()},
         "steady_slice_ms": 250.0,
-        "notes": "Measured by --measure-production on this machine; the reporter's Pi will differ.",
+        "notes": (
+            "Receive-chunk boundaries, not server application writes; replayed "
+            "as an approximation. Measured on this machine, not the reporter's Pi."
+        ),
     }
+    return validate_trace(trace)
 
 
 def repack(session_dir: pathlib.Path) -> pathlib.Path:
@@ -2977,6 +3555,8 @@ def repack(session_dir: pathlib.Path) -> pathlib.Path:
     }
     session._results = {}
     session._notes = {}
+    session.stopping = threading.Event()
+    session.ua_observations = []
     if session.results_json.exists():
         data = json.loads(session.results_json.read_text())
         session._results = dict(data.get("outcomes") or {})
@@ -3092,27 +3672,38 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.asgi_port and sources["bbc"].usable:
             backend = AsgiBackend(
-                source=sources["bbc"],
+                cases=cases,
+                sources=sources,
+                session=session,
                 label=args.label,
                 bitrate_kbps=args.bitrate,
                 host="0.0.0.0",
                 port=args.asgi_port,
-                trace=trace_writes(trace),
+                backend_name="asgi",
+                allow_radio=args.radio_ip,
             )
             if backend.start():
                 backends["asgi"] = backend
-                session.log(f"ASGI backend ready on port {args.asgi_port} (dev3 h11 adapter)")
+                session.log(
+                    f"ASGI backend ready on port {args.asgi_port} "
+                    f"(radioconv {backend.versions.get('radioconv')}, "
+                    f"uvicorn {backend.versions.get('uvicorn')}, "
+                    f"h11 {backend.versions.get('h11')})"
+                )
             else:
                 session.log(f"ASGI backend unavailable: {backend.reason}")
                 session.record({"event": "asgi", **backend.summary()})
             stock = AsgiBackend(
-                source=sources["bbc"],
+                cases=cases,
+                sources=sources,
+                session=session,
                 label=args.label,
                 bitrate_kbps=args.bitrate,
                 host="0.0.0.0",
                 port=args.asgi_port + 1,
-                trace=trace_writes(trace),
+                backend_name="asgi_stock",
                 stock_h11=True,
+                allow_radio=args.radio_ip,
             )
             if stock.start():
                 backends["asgi_stock"] = stock
@@ -3227,6 +3818,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             stuck = server.wait_idle(5.0)
             if stuck:
                 session.log(f"handlers still running at shutdown: {', '.join(stuck)}")
+            session.stopping.set()
             if capture is not None:
                 capture.stop()
             for source in sources.values():

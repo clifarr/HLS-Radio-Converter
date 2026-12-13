@@ -131,6 +131,13 @@ a change.
   `results.json` and the optional bounded capture; a local results page records
   what the reporter actually heard, because bytes accepted are not proof of
   playback. See [docs/relay-probe-round2.md](docs/relay-probe-round2.md).
+  The ASGI group uses the real dev3 adapter and the same case registry, collects
+  the full initial burst before answering `200`, watches `http.disconnect`, and
+  releases its cursor on every path; its bytes are reported as *submitted to the
+  server*, never as socket-accepted or played. H3 replays the whole measured
+  trace. The archive targets 8 MiB with a 10 MiB hard ceiling, keeps a capture
+  under a separate soft limit rather than discarding it on overshoot, and lists
+  its actual members and omissions in `manifest.json`.
 
 ### Fixed
 

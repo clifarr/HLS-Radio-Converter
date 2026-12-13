@@ -717,8 +717,8 @@ def test_an_oversized_capture_is_omitted_with_a_reason(probe, tmp_path, upstream
     try:
         pcap = session.directory / "radio.pcap"
         pcap.write_bytes(b"\xd4\xc3\xb2\xa1" + b"\x00" * 64)
-        real_budget = probe.Capture.BUDGET_BYTES
-        probe.Capture.BUDGET_BYTES = 8
+        real_budget = probe.Capture.HARD_BYTES
+        probe.Capture.HARD_BYTES = 8
         try:
             archive = probe.write_zip(
                 session,
@@ -730,7 +730,7 @@ def test_an_oversized_capture_is_omitted_with_a_reason(probe, tmp_path, upstream
                 session_meta={},
             )
         finally:
-            probe.Capture.BUDGET_BYTES = real_budget
+            probe.Capture.HARD_BYTES = real_budget
         with zipfile.ZipFile(archive) as bundle:
             manifest = json.loads(bundle.read("manifest.json"))
             assert "radio.pcap" not in bundle.namelist()
@@ -762,3 +762,440 @@ def test_repack_rebuilds_a_zip_without_retesting(probe, tmp_path, upstream):
     with zipfile.ZipFile(archive) as bundle:
         assert "results.json" in bundle.namelist()
         assert "attempts.jsonl" in bundle.namelist()
+
+
+# ----------------------------------------------------------------- ASGI group
+def _free_port() -> int:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def _asgi_available() -> bool:
+    try:
+        import uvicorn  # noqa: F401
+
+        import radioconv  # noqa: F401
+        from radioconv.wire_h11 import listener_wire_protocol  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+requires_asgi = pytest.mark.skipif(
+    not _asgi_available(), reason="radioconv/uvicorn not importable in this interpreter"
+)
+
+
+def _asgi_backend(probe, tmp_path, source, *, backend="asgi", cases=None):
+    port = _free_port()
+    session = probe.Session(tmp_path, echo=False)
+    all_cases = cases or probe.build_cases(asgi_port=port)
+    backend_obj = probe.AsgiBackend(
+        cases=all_cases,
+        sources={"bbc": source},
+        session=session,
+        label="Probe Relay",
+        bitrate_kbps=128,
+        host="127.0.0.1",
+        port=port,
+        backend_name=backend,
+        stock_h11=backend == "asgi_stock",
+        allow_radio=None,
+    )
+    assert backend_obj.start() is True, backend_obj.reason
+    return backend_obj, session, all_cases, port
+
+
+@requires_asgi
+def test_asgi_h1_h2_answer_http10_with_a_real_burst(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    backend, session, _cases, port = _asgi_backend(probe, tmp_path, source)
+    try:
+        for target in ("/bbc-converter.mp3", probe.ORIGINAL_TARGET):
+            data = _request(port, _get(target, version="HTTP/1.0"), read=17000, timeout=4)
+            head, _, body = data.partition(b"\r\n\r\n")
+            assert head.startswith(b"HTTP/1.0 200 OK"), head[:40]
+            assert b"Transfer-Encoding" not in head and b"Content-Length" not in head
+            assert b"icy-name:Probe Relay" in head
+            assert len(body) >= 16384, len(body)
+            assert probe.describe_stream(body)["ok"] is True
+        deadline = time.monotonic() + 8
+        ends: List[Dict] = []
+        while time.monotonic() < deadline:
+            ends = _records(session, "stream-end", timeout=0.1)
+            if {record["case"] for record in ends} >= {"H1", "H2"}:
+                break
+            time.sleep(0.05)
+        assert {record["case"] for record in ends} >= {"H1", "H2"}
+        assert all(record["body_bytes_submitted"] >= 16384 for record in ends)
+        assert all(record["accounting"].startswith("ASGI body bytes") for record in ends)
+    finally:
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+@requires_asgi
+def test_asgi_h3_replays_the_whole_trace(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    backend, session, _cases, port = _asgi_backend(probe, tmp_path, source)
+    expected = sum(size for _, size in probe.trace_writes(probe.DEFAULT_PRODUCTION_TRACE))
+    try:
+        data = _request(port, _get("/bbc-prod-group.mp3"), read=expected + 5000, timeout=5)
+        head, _, body = data.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.0 200 OK")
+        assert len(body) >= expected, (len(body), expected)
+        final = _records(session, "stream-end")[0]
+        assert final["case"] == "H3"
+        assert final["burst_bytes"] == expected
+        assert final["milestones"]["24000"] < 500
+    finally:
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+@requires_asgi
+def test_asgi_h4_records_its_actual_framing(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    port = _free_port()
+    session = probe.Session(tmp_path, echo=False)
+    cases = probe.build_cases(asgi_port=port - 1)
+    backend = probe.AsgiBackend(
+        cases=cases,
+        sources={"bbc": source},
+        session=session,
+        label="Probe Relay",
+        bitrate_kbps=128,
+        host="127.0.0.1",
+        port=port,
+        backend_name="asgi_stock",
+        stock_h11=True,
+    )
+    assert backend.start() is True, backend.reason
+    try:
+        data = _request(port, _get("/bbc-converter.mp3"), read=17000, timeout=4)
+        head, _, body = data.partition(b"\r\n\r\n")
+        # Stock h11 answers HTTP/1.1: recorded as such, never claimed equal.
+        assert head.startswith(b"HTTP/1.1 200 OK"), head[:40]
+        assert body
+        final = _records(session, "stream-end")[0]
+        assert final["backend"] == "asgi_stock"
+        assert final["case"] == "H4"
+    finally:
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+@requires_asgi
+def test_asgi_head_and_methods_are_not_playback(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    backend, session, _cases, port = _asgi_backend(probe, tmp_path, source)
+    try:
+        head = _request(port, b"HEAD /bbc-converter.mp3 HTTP/1.1\r\nHost: x\r\n\r\n", read=200)
+        assert head.startswith(b"HTTP/1.0 200 OK")
+        post = _request(
+            port,
+            b"POST /bbc-converter.mp3 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+            read=200,
+        )
+        assert post.startswith(b"HTTP/1.1 405")
+        assert session.counts.get("H1", 0) == 0
+        assert session.other_counts["preflight"].get("H1") == 1
+    finally:
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+@requires_asgi
+def test_asgi_allowlist_refuses_a_foreign_peer(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    port = _free_port()
+    session = probe.Session(tmp_path, echo=False)
+    cases = probe.build_cases(asgi_port=port - 1)
+    backend = probe.AsgiBackend(
+        cases=cases,
+        sources={"bbc": source},
+        session=session,
+        label="Probe Relay",
+        bitrate_kbps=128,
+        host="127.0.0.1",
+        port=port,
+        backend_name="asgi",
+        allow_radio="192.0.2.99",
+    )
+    assert backend.start() is True, backend.reason
+    try:
+        response = _request(port, _get("/bbc-converter.mp3"), read=200)
+        assert response.startswith(b"HTTP/1.1 403"), response[:40]
+        assert session.counts.get("H1", 0) == 0
+    finally:
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+@requires_asgi
+def test_asgi_disconnect_is_terminal_and_releases_the_cursor(probe, tmp_path, upstream):
+    import struct
+
+    source = _warm(probe, upstream.start())
+    backend, session, _cases, port = _asgi_backend(probe, tmp_path, source)
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(_get("/bbc-converter.mp3", headers={"User-Agent": "FSL IR/0.1"}))
+        sock.recv(8192)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        ends = _records(session, "stream-end", timeout=8)
+        assert ends, "no terminal record after an ASGI reset"
+        final = ends[0]
+        assert final["terminal_reason"] in {"asgi-disconnect", "asgi-cancelled"}, final
+        assert final["disconnect_detected"] is True
+        deadline = time.monotonic() + 5
+        while source._cursors and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not source._cursors, "the ASGI cursor leaked after a disconnect"
+    finally:
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+@requires_asgi
+def test_asgi_repeated_connections_keep_ua_chronology(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    backend, session, _cases, port = _asgi_backend(probe, tmp_path, source)
+    try:
+        for agent in ("FSL IR2.11", "NSPlayer/8.0.0.3801", "FSL IR/0.1"):
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            sock.sendall(_get("/bbc-converter.mp3", headers={"User-Agent": agent}))
+            sock.settimeout(1.5)
+            with __import__("contextlib").suppress(OSError):
+                sock.recv(4096)
+            sock.close()
+            time.sleep(0.05)
+        _records(session, "stream-end", timeout=8)
+        agents = [
+            item["user_agent"] for item in session.ua_observations if item.get("case") == "H1"
+        ]
+        assert agents[:3] == ["FSL IR2.11", "NSPlayer/8.0.0.3801", "FSL IR/0.1"]
+        assert all(item["connection"] for item in session.ua_observations)
+        # A later client still works after the churn.
+        data = _request(port, _get("/bbc-converter.mp3"), read=17000, timeout=4)
+        assert data.startswith(b"HTTP/1.0 200 OK")
+    finally:
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+@requires_asgi
+def test_asgi_shutdown_with_an_active_client_keeps_the_record(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    backend, session, cases, port = _asgi_backend(probe, tmp_path, source)
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock.sendall(_get("/bbc-converter.mp3"))
+    sock.recv(8192)
+    try:
+        session.stopping.set()
+        backend.stop()
+        ends = _records(session, "stream-end", timeout=8)
+        assert ends, "shutdown lost the terminal record"
+        assert ends[0]["terminal_reason"] in {"server-stopping", "asgi-disconnect"}
+        archive = probe.write_zip(
+            session,
+            cases=cases,
+            sources={"bbc": source},
+            backends={"asgi": backend},
+            trace=probe.DEFAULT_PRODUCTION_TRACE,
+            capture_info={"enabled": False},
+            session_meta={},
+        )
+        with zipfile.ZipFile(archive) as bundle:
+            assert "attempts.jsonl" in bundle.namelist()
+    finally:
+        sock.close()
+        backend.stop()
+        source.stop()
+        session.close()
+
+
+# ------------------------------------------------------- experiment integrity
+def test_w9_sends_the_first_piece_immediately(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-gap-pieces.mp3"]
+    try:
+        server._serve_case(
+            _ScriptedSocket(10**9),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        final = _records(session, "stream-end")[0]
+        audio = [w for w in final["initial_writes"] if not w.get("headers_only")]
+        assert audio[0]["at_ms"] - final["first_header_write_ms"] < 8
+        assert audio[1]["at_ms"] - audio[0]["at_ms"] >= 8
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_w2_still_delays_the_first_body(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-gap10.mp3"]
+    try:
+        server._serve_case(
+            _ScriptedSocket(10**9),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        final = _records(session, "stream-end")[0]
+        gap = final["first_audio_write_ms"] - final["first_header_write_ms"]
+        assert gap >= 8.0
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_b0_records_milestones_reached_during_the_steady_body(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-burst0.mp3"]
+    try:
+        server._serve_case(
+            _ScriptedSocket(10**9),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        final = _records(session, "stream-end")[0]
+        # B0 has no burst, so every milestone is reached in the paced body.
+        assert "512" in final["milestones"] and "4000" in final["milestones"]
+        assert final["milestones"]["512"] >= 150
+        assert final["milestones_missing"] == []
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_the_initial_window_hash_matches_the_bytes_served(probe, tmp_path, upstream):
+    import hashlib
+
+    source = _warm(probe, upstream.start())
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    case = server.by_target["/bbc-converter.mp3"]
+    try:
+        server._serve_case(
+            _ScriptedSocket(10**9),
+            case,
+            "HTTP/1.0",
+            {"connection": "10.0.0.9:1", "peer": "10.0.0.9"},
+            time.monotonic(),
+        )
+        final = _records(session, "stream-end")[0]
+        window = source.peek(final["buffer_offset"], 16384)
+        assert final["initial_window_sha256"] == hashlib.sha256(window).hexdigest()
+        assert final["initial_window_bytes"] == len(window)
+    finally:
+        source.stop()
+        session.close()
+
+
+def test_an_insufficient_burst_releases_the_cursor(probe, tmp_path):
+    short = _FakeUpstream(mp3_stream(4))  # ~1.7 KiB, less than a burst
+    short.start()
+    source = _warm(
+        probe,
+        short.start(),
+    )
+    server, session, _ = _bare_server(probe, tmp_path, source)
+    try:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        thread = threading.Thread(target=lambda: server.handle(*listener.accept()), daemon=True)
+        thread.start()
+        response = _request(port, _get("/bbc-converter.mp3"), read=200)
+        thread.join(timeout=5)
+        assert response.startswith(b"HTTP/1.1 503")
+        assert not source._cursors, "the failed burst leaked its cursor"
+    finally:
+        server.stop()
+        listener.close()
+        source.stop()
+        short.stop()
+        session.close()
+
+
+def test_the_trace_schema_and_units_are_explicit(probe):
+    cases = {case.case_id: case for case in probe.build_cases()}
+    trace = cases["B9"].as_dict()["trace"]
+    assert trace and all("at_s" in item and "at_ms" in item for item in trace)
+    assert trace[0]["at_ms"] == pytest.approx(trace[0]["at_s"] * 1000, abs=0.01)
+    with pytest.raises(ValueError):
+        probe.validate_trace({"writes": [{"at_ms": 10, "bytes": 100}, {"at_ms": 5, "bytes": 100}]})
+    with pytest.raises(ValueError):
+        probe.validate_trace({"writes": [{"at_ms": 0, "bytes": 300000}]})
+    with pytest.raises(TypeError):
+        probe.validate_trace({"writes": ["nope"]})
+
+
+def test_the_ring_keeps_paced_listeners_without_overruns(probe, tmp_path):
+    upstream = _FakeUpstream(mp3_stream(1200))
+    upstream.start()
+    source = probe.Source("bbc", upstream.start(), prebuffer=131072, max_buffer=262144)
+    source.start()
+    assert source.wait_ready(10.0) is True
+    cursor = source.attach()
+    try:
+        deadline = time.monotonic() + 3.0
+        total = 0
+        while time.monotonic() < deadline:
+            chunk = cursor.read(3200, 1.0)
+            if chunk is None:
+                break
+            total += len(chunk)
+            time.sleep(0.2)
+        assert cursor.overruns == 0, "a paced listener was overtaken by trimming"
+        assert total > 16384
+    finally:
+        cursor.close()
+        source.stop()
+        upstream.stop()
+
+
+def test_the_archive_inventory_matches_its_members(probe, tmp_path, upstream):
+    source = _warm(probe, upstream.start())
+    _server, session, cases = _bare_server(probe, tmp_path, source)
+    session.record({"event": "stream-end", "case": "R0"})
+    try:
+        archive = probe.write_zip(
+            session,
+            cases=cases,
+            sources={"bbc": source},
+            backends={},
+            trace=probe.DEFAULT_PRODUCTION_TRACE,
+            capture_info={"enabled": False},
+            session_meta={},
+        )
+        with zipfile.ZipFile(archive) as bundle:
+            names = sorted(bundle.namelist())
+            manifest = json.loads(bundle.read("manifest.json"))
+        assert sorted(manifest["files"]) == names
+        assert archive.stat().st_size < 10 * 1024 * 1024
+    finally:
+        source.stop()
+        session.close()

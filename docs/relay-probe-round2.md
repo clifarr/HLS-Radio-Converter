@@ -41,7 +41,14 @@ Options: `--converter-url`, `--upstream`, `--host`, `--port`, `--radio-ip`,
 `--radio-ip` restricts **stream** requests to that address; `/status`,
 `/results` and `/urls.txt` stay reachable so the operator can use the page.
 Packet capture is optional, needs `--capture` and a valid `--radio-ip`, and is
-skipped with a recorded reason when tcpdump or permissions are unavailable.
+skipped with a recorded reason when tcpdump or permissions are unavailable. It
+covers the raw port, both ASGI ports and the converter's port, filtered to the
+radio only, with a 1024-byte snaplen. tcpdump stops at a 5 MiB soft limit; a
+capture file is only omitted if it would push the archive over its hard ceiling,
+and any omission is listed with its reason. The capture is continuous, so a very
+long session can spend its budget on early cases; the bundle records the bytes,
+time range and tcpdump's own packet/drop counters rather than pretending the
+coverage is complete.
 
 ## One session, one ZIP
 
@@ -59,21 +66,28 @@ console.log  production-trace.json  capture-info.json  radio*.pcap
 
 The page never plays audio, so it cannot contaminate the measurements. An
 unfilled case stays `unknown`, never `failed`. `--repack <session-dir>` rebuilds
-the ZIP after an interrupted exit without re-testing. The ZIP is written
-atomically and verified with `ZipFile.testzip()`.
+the ZIP after an interrupted exit without re-testing, preserving the saved
+outcomes and evidence. The ZIP is written atomically, verified with
+`ZipFile.testzip()`, must contain every required member, and targets 8 MiB with a
+10 MiB hard ceiling; text diagnostics and outcomes are never dropped for size.
+`manifest.json` lists the archive's actual members and any omission.
 
 ## Cases
 
 Every case uses the same validated BBC audio from the converter's own stream,
-the same frozen profile-D header block, HTTP/1.0, a close-delimited body and
-TCP_NODELAY - except the one property named. `R1` is the independent SomaFM
-control.
+the same frozen profile-D header block, the same station label, HTTP/1.0, a
+close-delimited body and TCP_NODELAY - except the one property named. The default
+label is round one's `Probe Relay`, so R0 reproduces S6 rather than silently
+changing it; overriding `--label` changes every controlled case together and is
+recorded. The ring and prebuffer defaults are larger than round one's and are
+recorded in `sources.json`; the dynamic `date` differs between runs. `R1` is the
+independent SomaFM control.
 
 ### R - baseline
 
 | ID | Target | Intent |
 |---|---|---|
-| R0 | `/bbc-converter.mp3` | Round one's working S6: 16 KiB combined write, 200 ms pacing. The anchor. |
+| R0 | `/bbc-converter.mp3` | Round one's working S6: `Probe Relay` label, 16 KiB combined write, 200 ms pacing. The anchor. |
 | R1 | `/soma-control.mp3` | Independent known-good control: SomaFM audio and upstream-style headers. |
 
 ### U - request target
@@ -118,11 +132,11 @@ All counts are **audio only**, never HTTP headers.
 | ID | Variant | Intent |
 |---|---|---|
 | W1 | headers, then 16 KiB, no delay | Split header/body only. |
-| W2 / W3 / W4 | 10 / 25 / 100 ms gap | Around and beyond the old reset median. |
-| W5 | 250 ms gap | Round one's S9 with BBC audio. |
+| W2 / W3 / W4 | 10 / 25 / 100 ms first-body gap | Around and beyond the old reset median. |
+| W5 | 250 ms first-body gap | Round one's S9 with BBC audio. |
 | W6 | whole response +250 ms | Round one's S8 with BBC audio (optional). |
 | W8 | W1 with TCP_NODELAY off | Nagle may change packet grouping, not bytes. |
-| W9 | 4,000 B then the rest in 10 ms steps | Cumulative delivery inside the detection window. |
+| W9 | 4,000 B immediately, then 10 ms steps | Cumulative delivery inside the detection window; the first piece is not delayed. |
 | W10 | measured header-to-audio timing, then R0 | Cold-start replay. |
 
 ### H - HTTP stack
@@ -134,10 +148,34 @@ All counts are **audio only**, never HTTP headers.
 | H3 | same, production-style small body messages | First body message size vs ASGI stack. |
 | H4 | stock Uvicorn h11 (optional) | Records actual framing; a multi-variable control. |
 
-The ASGI app is a synthetic diagnostic app on its own port, using the dev3
-adapter and the same ring buffer. It is started and stopped by the script; when
-`radioconv`/uvicorn cannot be imported the group is marked unavailable with the
-reason, never faked.
+The ASGI app is a synthetic diagnostic app on its own port, using the real
+`radioconv.wire_h11.IcecastH11Protocol` and the same ring buffer and case
+registry. It is started and stopped by the script; when `radioconv`/uvicorn
+cannot be imported the group is marked unavailable with the reason, never faked.
+The bundle records the installed `radioconv`, Uvicorn, h11 and Python versions
+and the effective server options.
+
+The ASGI group is instrumented as carefully as the raw group, but its accounting
+is different and labelled as such: `body_bytes_submitted` counts bytes handed to
+`await send()`, not bytes the socket accepted. Uvicorn can return from `send()`
+after a disconnect without delivering anything, so ASGI records never claim TCP
+acknowledgement, reset direction or playback. Every attempt has one start and one
+terminal record, including disconnects, source loss and shutdown; the terminal
+reason is `asgi-disconnect`, `asgi-cancelled`, `source-ended`, `source-error`,
+`insufficient-audio`, `server-stopping` or `internal-error`.
+
+The initial burst is collected **before** `http.response.start`: H1/H2/H4 need
+16,384 validated audio bytes, H3 the full trace burst, with a five-second
+deadline. If it cannot be collected the answer is `503`, never a `200` with a
+short body. The post-burst cadence uses the same byte-rate pacer as the raw
+cases (200 ms slices, 250 ms for H3), not a fixed sleep. A cancellation-aware
+receive task watches `http.disconnect`; the cursor is released exactly once on
+every exit, and a client reset therefore cannot pin the producer.
+
+`--radio-ip` applies to ASGI stream requests too, using the real peer address
+from the ASGI scope; `/results` and `/status` stay reachable so the operator can
+use the page. `HEAD` is recorded as a preflight, other methods are refused, and
+an unknown target is a recorded 404 rather than a playback attempt.
 
 **Not implemented:** H6/H7 (an isolated instance of the real converter handler
 with a short alias) would need a second pipeline, FFmpeg child and broadcaster
@@ -160,8 +198,14 @@ audio: 4000, 4000, 359, 4000, 4000, 359, 4000, 4000, 359 at ~4-5 ms intervals
 ```
 
 It is **emulated**, not measured on the reporter's Pi, and every bundle records
-that. B9/B10/W10 replay it so a raw server can approximate production delivery;
-if the real trace differs, the discrepancy is visible rather than hidden.
+that. The measurement reads `socket.recv()` chunks, which are not guaranteed
+server application-write boundaries - the kernel may split or coalesce them - so
+the trace is labelled `provenance: socket-recv-chunks` and replayed as an
+approximation, never as an exact reproduction of the Uvicorn transport. The
+trace schema is validated (finite, ordered, positive writes, bounded total), and
+the JSON uses explicit `at_s` and `at_ms` fields so a unit cannot be misread.
+B9/B10/W10 and H3 replay the same declared grouping and pacing; H3 replays the
+whole burst, not the first 16 KiB.
 
 ## Reading the result
 
@@ -187,6 +231,11 @@ authority on packet timing and reset direction.
   unavailable.
 - The ASGI app is synthetic: it is not the production handler, only the same
   adapter and a comparable body pattern.
-- The production trace comes from the maintainer's machine.
+- The production trace comes from the maintainer's machine and is derived from
+  receive chunks, not instrumented application writes.
+- The ASGI group is a synthetic app using the real adapter; it is not the
+  production streaming handler. `await send()` is not socket delivery.
+- A single continuous capture can favour early cases on a long session; the
+  recorded coverage says so.
 - H6/H7 are not implemented (see above).
 - No case proves firmware behaviour; only the reporter's listening results do.
