@@ -806,7 +806,8 @@ def test_mime_override_reaches_the_wire(hls_server):
 
 # --------------------------------------------------------------------- versions
 def test_experimental_version_is_visible_everywhere(live_server):
-    assert __version__ == "2.4.5.dev3+pr.icecast"
+    # Pinned deliberately: a version bump should be a conscious edit here too.
+    assert __version__ == "2.4.5.dev4+pr.icecast"
 
     health = httpx.get(live_server + "/health", timeout=10).json()
     assert health["version"] == __version__

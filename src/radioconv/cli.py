@@ -126,6 +126,15 @@ def build_parser() -> argparse.ArgumentParser:
     url_cmd.add_argument("url", help="the .m3u8 URL")
     url_cmd.add_argument("--host", help="host or IP the radio should use")
     url_cmd.add_argument("--port", type=int, help="port to use")
+    url_cmd.add_argument(
+        "--format",
+        choices=["compressed", "legacy", "query", "all"],
+        default="compressed",
+        help=(
+            "which playback URL to print: compressed (default), legacy "
+            "(/<percent-encoded-url>), query (/stream?url=...), or all three"
+        ),
+    )
 
     return parser
 
@@ -328,12 +337,23 @@ def cmd_probe(args: argparse.Namespace, settings: Settings) -> int:
 
 # ----------------------------------------------------------------------- url
 def cmd_url(args: argparse.Namespace, settings: Settings) -> int:
-    from urllib.parse import quote
+    """Print the playback URL for one source, in the requested format.
+
+    The default changed to ``compressed`` because that is the form a radio
+    should be given: a source URL containing ``.m3u8`` can be mistaken for a
+    playlist. ``--format all`` prints compressed, legacy, query - in that order,
+    one URL per line and nothing else, so a script can still parse it.
+    """
+    from . import urlcodec
 
     host = args.host or settings.public_host or "localhost"
     port = args.port or settings.port
-    print(f"http://{host}:{port}/{quote(args.url, safe='')}")
-    print(f"http://{host}:{port}/stream?url={quote(args.url, safe='')}")
+    base = f"http://{host}:{port}"
+    if args.format == "all":
+        for fmt in urlcodec.FORMATS:
+            print(urlcodec.build_url(base, args.url, fmt))
+        return 0
+    print(urlcodec.build_url(base, args.url, args.format))
     return 0
 
 

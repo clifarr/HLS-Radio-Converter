@@ -43,11 +43,70 @@ can play.</p>
 {% if target and usable %}
 <section class="card result">
   <p><strong>Radio URL</strong> - paste this into the radio:</p>
-  <code class="block">{{ radio_url }}</code>
-  <p class="muted">
-    Or <a href="{{ listen_url }}">play it in this browser</a>.
+  {# Server-rendered so the page works without JavaScript: every format is
+     already on the page, the script only hides the unselected ones. #}
+  <label for="url-format"><strong>URL format</strong></label>
+  <select id="url-format" name="format">
+    {% for option in url_formats %}
+    <option value="{{ option.id }}"{% if option.recommended %} selected{% endif %}>{{ option.label }}</option>
+    {% endfor %}
+  </select>
+  <code class="block" id="radio-url" data-url="{{ radio_url }}">{{ radio_url }}</code>
+  <p class="muted small">
+    <strong>Compressed</strong> keeps the source URL opaque, which some radios
+    need: a URL containing <code>.m3u8</code> can be mistaken for a playlist even
+    when the response is plain MP3. The other two formats still work and are
+    listed below for anything that prefers them.
   </p>
+  <p>
+    <button type="button" id="copy-url" hidden>Copy URL</button>
+    <span id="copy-status" class="muted small" role="status" aria-live="polite"></span>
+  </p>
+  <p class="muted">
+    Or <a id="listen-link" href="{{ listen_url }}">play it in this browser</a>.
+  </p>
+  <details>
+    <summary>All formats</summary>
+    <ul class="formats">
+      {% for option in url_formats %}
+      <li>
+        <strong>{{ option.label }}</strong>
+        <code class="block">{{ option.url }}</code>
+      </li>
+      {% endfor %}
+    </ul>
+  </details>
 </section>
+<script>
+(function () {
+  var select = document.getElementById("url-format");
+  var output = document.getElementById("radio-url");
+  var listen = document.getElementById("listen-link");
+  var copy = document.getElementById("copy-url");
+  var status = document.getElementById("copy-status");
+  if (!select || !output) { return; }
+  var urls = {{ url_formats | map(attribute="url") | list | tojson }};
+  var ids = {{ url_formats | map(attribute="id") | list | tojson }};
+  function apply() {
+    var index = Math.max(0, ids.indexOf(select.value));
+    var url = urls[index] || "";
+    output.textContent = url;
+    output.setAttribute("data-url", url);
+    if (listen) { listen.setAttribute("href", url); }
+  }
+  select.addEventListener("change", apply);
+  if (copy && navigator.clipboard) {
+    copy.hidden = false;
+    copy.addEventListener("click", function () {
+      navigator.clipboard.writeText(output.getAttribute("data-url") || "").then(
+        function () { status.textContent = "Copied."; },
+        function () { status.textContent = "Copy failed - select the URL above."; }
+      );
+    });
+  }
+  apply();
+})();
+</script>
 {% elif target %}
 <section class="card">
   <p><strong>That does not look like a stream URL.</strong></p>
@@ -131,6 +190,13 @@ can play.</p>
 <h2>How to use it</h2>
 <p>Give each radio the percent-encoded form of a stream URL. For example:</p>
 <p><code class="block">{{ example_radio_url }}</code></p>
+<p class="muted small">
+  That example uses the compressed format. The legacy
+  <code>/&lt;percent-encoded-url&gt;</code> and
+  <code>/stream?url=...</code> forms still work; use
+  <code>radioconv url --format legacy</code> or <code>--format query</code>
+  when you need them.
+</p>
 <p>...or, more readably, <code>{{ base }}/stream?url=&lt;url&gt;</code></p>
 <p class="muted">
   There is no station list to configure: the radio is the configuration, and the

@@ -72,7 +72,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from . import __version__, web
+from . import __version__, urlcodec, web
 from . import hls as hls_mod
 from . import metrics as metrics_mod
 from .config import Settings, SettingsStore
@@ -392,7 +392,7 @@ HTTP audio stream that devices which only understand ``audio/mpeg`` can play.
 
 | Goal | Use |
 |---|---|
-| **Play a station** (what a radio does) | `GET /<percent-encoded-url>`, or `GET /stream?url=…` |
+| **Play a station** (what a radio does) | `GET /s/1/<token>` (**recommended**), or `GET /<percent-encoded-url>`, or `GET /stream?url=…` |
 | **Find out what a stream is** before playing it | `GET /probe?url=…` |
 | **Check the service is healthy** | `GET /health` |
 | **Read the numbers from a script** | `GET /metrics.json` |
@@ -407,6 +407,10 @@ HTTP audio stream that devices which only understand ``audio/mpeg`` can play.
   station plays. There is no `Content-Length` and no final byte.
 * **`/probe` starts no stream.** It fetches the playlist, reports what it found
   and returns. Use it to answer "why is this station slow?" without attaching.
+* **`/s/1/<token>` is compression, not encryption.** The source URL is
+  compressed with a fixed dictionary and Base64url-encoded so a radio cannot see
+  `.m3u8` in the target - some radios mistake such a URL for a playlist. Anyone
+  can decode it: it does not protect credentials or signed query strings.
 * **`GET /` does not stream either.** It is a normal HTML page that shows you a
   URL to copy; playing is a separate link.
 * **`/health`, `/metrics.json` and `/metrics` report the same numbers.** They
@@ -962,6 +966,70 @@ def create_app(
             overrides=overrides,
             label=parse_label(request.query_params, target),
             route="query",
+        )
+
+    # ------------------------------------------------------- compressed URLs
+    @app.get(
+        "/s/{version}/{token}",
+        tags=["playback"],
+        summary="Stream a station (compressed form)",
+        description=(
+            "The **recommended** playback URL. The source URL is compressed with "
+            "a fixed dictionary and encoded as URL-safe Base64, so the request "
+            "target contains no `.m3u8`, no dots and no percent-escapes: radios "
+            "that treat an HLS-looking URL as a playlist still play it.\n\n"
+            "`version` is the permanent wire-format version (currently `1`), not "
+            "the application version. The token is self-contained - no database, "
+            "no registration, no key - and decodes to the same pipeline the other "
+            "two forms use, so a compressed URL joins an existing session when the "
+            "decoded source matches.\n\n"
+            "This is compression, not encryption: anyone can decode the token, so "
+            "never treat it as protecting credentials or signed query strings.\n\n"
+            "Overrides (`br`, `codec`, `name`) work exactly as on `/stream`; they "
+            "belong in the outer query string, because every upstream parameter is "
+            "inside the token."
+        ),
+        response_class=StreamingResponse,
+        response_description="A continuous `audio/mpeg` (or `audio/aac`) stream.",
+        responses={
+            400: {
+                "description": "The version or token is malformed, or does not decode to an http(s) URL."
+            },
+            503: {"description": "At capacity. Retry after the `Retry-After` header."},
+        },
+    )
+    async def stream_compressed(request: Request, version: str, token: str) -> Response:
+        """The opaque, compressed playback form.
+
+        Deliberately *not* a redirect: the radio must see one playable response.
+        A malformed token is rejected here, before any source validation or
+        network I/O, and the token never appears in an error message.
+        """
+        if version != str(urlcodec.WIRE_VERSION):
+            _log_rejection(request, "unsupported-url-version", route="compressed", status=400)
+            raise HTTPException(status_code=400, detail="unsupported compressed URL version")
+        try:
+            target = urlcodec.decode_source(token)
+        except urlcodec.UrlCodecError:
+            _log_rejection(request, "invalid-compressed-token", route="compressed", status=400)
+            raise HTTPException(status_code=400, detail="malformed compressed URL") from None
+        # The token is the whole source, so validate without transforming it:
+        # decode_target() would re-decode percent-escapes that are already the
+        # source's own, changing the value under test.
+        parts = urlsplit(target)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            _log_rejection(request, "invalid-url", route="compressed", status=400)
+            raise HTTPException(status_code=400, detail="url must be an http(s) URL")
+        overrides = parse_controls(request.query_params)
+        return await _stream(
+            request,
+            primary_url=target,
+            sources=[target],
+            settings=live(),
+            manager=manager,
+            overrides=overrides,
+            label=parse_label(request.query_params, target),
+            route="compressed",
         )
 
     # ------------------------------------------------------------------ compat

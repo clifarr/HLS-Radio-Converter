@@ -3,7 +3,42 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] - experimental tester build `2.4.5.dev3+pr.icecast`
+## [Unreleased] - experimental tester build `2.4.5.dev4+pr.icecast`
+
+### Added
+
+- **Compressed radio URLs, now the default.** `GET /s/1/<token>` carries the
+  source URL compressed with a fixed 254-entry radio dictionary and encoded as
+  unpadded URL-safe Base64, so the request target cannot contain `.m3u8`, a dot
+  or a percent-escape. Some radios - the Pure Elan Connect+ in
+  [issue #3](https://github.com/clifarr/HLS-Radio-Converter/issues/3) - treat an
+  HLS-looking URL as a playlist even when the response is continuous MP3; round
+  two of the diagnostic probe showed the request target was the only variable
+  that separated working from failing cases. The token is self-contained and
+  stateless: no database, no registration, no key, no redirect. It is
+  compression, **not encryption** - anyone can decode it, so it does not protect
+  credentials or signed query strings.
+- **Both older forms still work unchanged**: `/<percent-encoded-url>` and
+  `/stream?url=...`, including their tolerated double-encoded and raw-query
+  variants. All three decode to the same source and join the same live session.
+- **A format selector in the web UI**, defaulting to compressed, with all three
+  URLs generated server-side from one source so switching never re-probes. The
+  page works without JavaScript (all formats are listed) and the copy button
+  degrades to selecting the text. The example URL and the passthrough link now
+  use the compressed form too.
+- **`radioconv url --format {compressed,legacy,query,all}`**. The default output
+  changed from two lines to one compressed URL; `--format all` prints
+  compressed, legacy, query in that order. Scripts that parsed the old two-line
+  output need `--format all`.
+- **`src/radioconv/urlcodec.py`** - the codec, with the frozen v1 dictionary, its
+  SHA-256 digest and golden vectors pinned by tests. The wire format is
+  versioned (`/s/1/...`): the codebook can never change without a new route
+  version, so every token already given to a radio keeps decoding. The wire
+  contract, the frozen dictionary digest, the golden vectors and the measured
+  length comparison are documented in
+  [docs/compressed-urls.md](docs/compressed-urls.md).
+
+## [2.4.5.dev3+pr.icecast] - experimental tester build
 
 **Not a release.** This entry describes the listener wire-compatibility test
 build for [issue #3](https://github.com/clifarr/HLS-Radio-Converter/issues/3).

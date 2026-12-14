@@ -192,9 +192,40 @@ def test_check_flag_says_what_the_extra_work_costs():
     assert defaults.skip_port is False
 
 
-def test_url_command_prints_both_shapes(capsys):
+def test_url_command_defaults_to_the_compressed_shape(capsys):
+    """The default changed: one URL, the compressed form, and nothing else.
+
+    Scripts that parsed the old two-line output need ``--format all`` (or
+    ``legacy``/``query``); the change is deliberate and documented.
+    """
+    from radioconv import urlcodec
+
     assert (
         cli.main(["url", "https://example.com/a.m3u8", "--host", "10.0.0.5", "--port", "9000"]) == 0
+    )
+    out = capsys.readouterr().out
+    assert out.strip() == urlcodec.build_radio_url(
+        "http://10.0.0.5:9000", "https://example.com/a.m3u8"
+    )
+    assert "/s/1/" in out
+    assert ".m3u8" not in out.split("9000", 1)[1]
+
+
+def test_url_command_still_prints_the_legacy_shapes(capsys):
+    assert (
+        cli.main(
+            [
+                "url",
+                "https://example.com/a.m3u8",
+                "--host",
+                "10.0.0.5",
+                "--port",
+                "9000",
+                "--format",
+                "all",
+            ]
+        )
+        == 0
     )
     out = capsys.readouterr().out
     assert "http://10.0.0.5:9000/https%3A%2F%2Fexample.com%2Fa.m3u8" in out

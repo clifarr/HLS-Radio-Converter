@@ -26,7 +26,7 @@ from urllib.parse import quote
 from fastapi import Request
 from fastapi.responses import HTMLResponse
 
-from . import __version__
+from . import __version__, urlcodec
 from .config import Settings
 
 if TYPE_CHECKING:  # pragma: no cover - import time only
@@ -173,6 +173,9 @@ def index_page(
     # different encodings, each one the template's job except this one.
     encoded = quote(target, safe="") if usable else ""
     engine = _engine(probe, settings) if probe is not None else None
+    # Every format is generated here, from the same source, so switching the
+    # selector never re-probes and never changes the stream options.
+    urls = urlcodec.all_urls(base, target) if usable else {}
 
     return _page(
         "index.html",
@@ -181,9 +184,21 @@ def index_page(
         target=target,
         usable=usable,
         example=EXAMPLE_URL,
-        example_radio_url=f"{base}/{quote(EXAMPLE_URL, safe='')}",
-        radio_url=f"{base}/{encoded}" if usable else "",
-        listen_url=f"{base}/stream?url={encoded}" if usable else "",
+        example_radio_url=urlcodec.build_radio_url(base, EXAMPLE_URL),
+        radio_url=urls.get("compressed", ""),
+        url_formats=[
+            {
+                "id": fmt,
+                "label": urlcodec.FORMAT_LABELS[fmt],
+                # Empty when the source is not usable: the template only renders
+                # this block for a usable source, but a missing key would be a
+                # 500 rather than an empty page.
+                "url": urls.get(fmt, ""),
+                "recommended": fmt == "compressed",
+            }
+            for fmt in urlcodec.FORMATS
+        ],
+        listen_url=urls.get("compressed", ""),
         # The checkbox reflects the choice the user just made, and defaults to
         # on for somebody arriving at the form for the first time. The
         # diagnostics themselves are *not* re-run unless asked: see the route.
@@ -194,7 +209,7 @@ def index_page(
         # Only ever set when forwarding is possible but not happening, because
         # that is the one case where a different URL produces a different
         # engine *and* the reader can act on it.
-        passthrough_url=_passthrough_url(engine, base, encoded),
+        passthrough_url=_passthrough_url(engine, base, target),
         probe_json_url=f"{base}/probe?url={encoded}" if usable else "",
         # Shown whether or not the stream was checked: it changes what the page
         # promises, so it belongs above the form rather than inside a result.
@@ -202,7 +217,7 @@ def index_page(
     )
 
 
-def _passthrough_url(engine: Optional[Dict[str, Any]], base: str, encoded: str) -> str:
+def _passthrough_url(engine: Optional[Dict[str, Any]], base: str, target: str) -> str:
     """The same stream, asked for in the codec that needs no FFmpeg.
 
     Only the ``codec`` override: the bitrate is irrelevant when nothing is being
@@ -214,9 +229,11 @@ def _passthrough_url(engine: Optional[Dict[str, Any]], base: str, encoded: str) 
     turned into a forward, so that case cannot arise. A ``ffmpeg_enabled`` test
     in this function would be unreachable - and a guard case proved it was.
     """
-    if not engine or not engine.get("kind") or not encoded:
+    if not engine or not engine.get("kind") or not target:
         return ""
-    return f"{base}/stream?url={encoded}&codec={engine['kind']}"
+    # The compressed form, because this link is copied into a radio and a
+    # `.m3u8` in the target is exactly what this release exists to avoid.
+    return f"{urlcodec.build_radio_url(base, target)}&codec={engine['kind']}"
 
 
 def _engine(result: Dict[str, Any], settings: Settings) -> Dict[str, Any]:
