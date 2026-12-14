@@ -3369,7 +3369,12 @@ class Capture:
             )
         )
         key = endpoints
-        server_side = (self.radio_ip, packet["dport"]) not in endpoints
+        # A packet whose *destination* is the radio is server-to-radio traffic.
+        # The earlier membership test was inverted, so the audio the radio
+        # receives was capped at the 4 KiB client allowance while its small
+        # request got the 20 KiB startup allowance - exactly backwards for the
+        # burst evidence this capture exists to keep.
+        server_side = packet["dst"] == self.radio_ip
         flow = flows.get(key)
         if flow is None:
             flow = {

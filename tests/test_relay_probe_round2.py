@@ -20,7 +20,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import ModuleType
-from typing import Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 import pytest
 
@@ -1332,6 +1332,112 @@ def test_the_capture_collector_keeps_late_startup_and_teardown(probe, tmp_path):
         )
         assert capture.stats["packets_retained"] < capture.stats["packets_read"]
         assert capture.stats["bytes_retained"] <= capture.RETAIN_BYTES
+    finally:
+        session.close()
+
+
+def _payload_by_direction(records, probe, radio_ip: str):
+    """Sum retained payload bytes for server->radio and radio->server frames."""
+    to_radio = 0
+    to_server = 0
+    for _at, frame, _orig in records:
+        packet = probe.Capture._ipv4_tcp(frame, 1)
+        if packet is None:
+            continue
+        if packet["dst"] == radio_ip:
+            to_radio += packet["payload"]
+        elif packet["src"] == radio_ip:
+            to_server += packet["payload"]
+    return to_radio, to_server
+
+
+def test_the_capture_keeps_the_full_server_startup_burst_and_caps_requests(probe, tmp_path):
+    """Direction must decide the limit: 20 KiB to the radio, 4 KiB from it.
+
+    The original membership test was inverted, so the radio's audio was capped
+    at the client allowance while its request got the startup allowance. This
+    asserts both sides explicitly with distinct payload markers.
+    """
+    session = probe.Session(tmp_path, echo=False)
+    radio, server = "192.168.1.50", "192.168.1.10"
+    try:
+        capture = probe.Capture(
+            radio_ip=radio,
+            ports=[8124],
+            path=session.directory / "radio.pcap",
+            session=session,
+            enabled=True,
+        )
+        frames = []
+        ts = 2000.0
+        # Handshake.
+        frames.append((ts, _ipv4_tcp(radio, server, 40000, 8124, b"", flags=0x02)))
+        frames.append((ts + 0.01, _ipv4_tcp(server, radio, 8124, 40000, b"", flags=0x12)))
+        # Radio -> server: a 1 KiB request plus 30 KiB of (unrealistic) upload.
+        for index in range(31):
+            frames.append(
+                (
+                    ts + 0.02 + index * 0.001,
+                    _ipv4_tcp(radio, server, 40000, 8124, b"C" * 1024, flags=0x18),
+                )
+            )
+        # Server -> radio: 40 KiB of startup audio.
+        for index in range(40):
+            frames.append(
+                (
+                    ts + 0.1 + index * 0.001,
+                    _ipv4_tcp(server, radio, 8124, 40000, b"S" * 1024, flags=0x18),
+                )
+            )
+        frames.append((ts + 0.5, _ipv4_tcp(server, radio, 8124, 40000, b"", flags=0x11)))
+        stream = __import__("io").BytesIO(
+            _pcap_global() + b"".join(_pcap_record(frame, at) for at, frame in frames)
+        )
+        capture._collect(stream)
+        assert capture.error == ""
+        _linktype, records = _read_pcap(session.directory / "radio.pcap")
+        to_radio, to_server = _payload_by_direction(records, probe, radio)
+        # The server direction must use the 20 KiB startup allowance, not 4 KiB.
+        assert to_radio >= capture.STARTUP_PAYLOAD, to_radio
+        assert to_radio <= capture.STARTUP_PAYLOAD + 1024, to_radio
+        # The client direction must use the 4 KiB allowance, not 20 KiB.
+        assert to_server >= capture.CLIENT_PAYLOAD, to_server
+        assert to_server <= capture.CLIENT_PAYLOAD + 1024, to_server
+        assert to_server < to_radio
+        # The FIN is kept even though both payload allowances are exhausted.
+        assert any(
+            probe.Capture._ipv4_tcp(frame, 1) is not None
+            and probe.Capture._ipv4_tcp(frame, 1)["fin"]
+            for _at, frame, _orig in records
+        )
+    finally:
+        session.close()
+
+
+def test_select_classifies_direction_per_packet(probe, tmp_path):
+    """A single packet's direction decides which allowance it is charged to."""
+    session = probe.Session(tmp_path, echo=False)
+    radio, server = "192.168.1.50", "192.168.1.10"
+    try:
+        capture = probe.Capture(
+            radio_ip=radio,
+            ports=[8124],
+            path=session.directory / "radio.pcap",
+            session=session,
+            enabled=True,
+        )
+        flows: Dict[Any, Dict[str, Any]] = {}
+        to_radio = _ipv4_tcp(server, radio, 8124, 40000, b"S" * 10000, flags=0x18)
+        to_server = _ipv4_tcp(radio, server, 40000, 8124, b"C" * 10000, flags=0x18)
+        keep_radio, key = capture._select(to_radio, 1, flows)
+        assert keep_radio is True
+        assert flows[key]["server_payload"] == 10000
+        assert flows[key]["client_payload"] == 0
+        keep_server, key2 = capture._select(to_server, 1, flows)
+        assert keep_server is True
+        assert key2 == key
+        assert flows[key]["client_payload"] == 10000
+        assert flows[key]["server_payload"] == 10000
     finally:
         session.close()
 

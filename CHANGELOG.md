@@ -143,7 +143,10 @@ a change.
   every FIN/RST and a few sampled later packets, so every test and retry keeps
   startup and teardown evidence instead of the budget being spent on the first
   stream. H3 replays the full trace and records each startup body message, and
-  B9 joins the primary set as its raw counterpart.
+  B9 joins the primary set as its raw counterpart. A direction test in the
+  collector was inverted, capping the radio's incoming audio at the 4 KiB client
+  allowance while its request got the 20 KiB startup allowance; the server
+  direction now keeps the full 20 KiB and both limits are asserted by tests.
 
 ### Fixed
 
