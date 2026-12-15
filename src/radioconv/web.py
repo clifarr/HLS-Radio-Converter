@@ -175,7 +175,7 @@ def index_page(
     engine = _engine(probe, settings) if probe is not None else None
     # Every format is generated here, from the same source, so switching the
     # selector never re-probes and never changes the stream options.
-    urls = urlcodec.all_urls(base, target) if usable else {}
+    urls, compressed_error, selected = _playback_urls(base, target) if usable else ({}, "", "")
 
     return _page(
         "index.html",
@@ -185,20 +185,23 @@ def index_page(
         usable=usable,
         example=EXAMPLE_URL,
         example_radio_url=urlcodec.build_radio_url(base, EXAMPLE_URL),
-        radio_url=urls.get("compressed", ""),
+        radio_url=urls.get(selected, ""),
+        # Why the recommended format is missing, when it is. The page then shows
+        # the older formats and selects one, rather than an empty URL that looks
+        # like a bug.
+        compressed_error=compressed_error,
         url_formats=[
             {
                 "id": fmt,
                 "label": urlcodec.FORMAT_LABELS[fmt],
-                # Empty when the source is not usable: the template only renders
-                # this block for a usable source, but a missing key would be a
-                # 500 rather than an empty page.
-                "url": urls.get(fmt, ""),
-                "recommended": fmt == "compressed",
+                # Only formats that actually produced a URL are offered.
+                "url": urls[fmt],
+                "recommended": fmt == selected,
             }
             for fmt in urlcodec.FORMATS
+            if fmt in urls
         ],
-        listen_url=urls.get("compressed", ""),
+        listen_url=urls.get(selected, ""),
         # The checkbox reflects the choice the user just made, and defaults to
         # on for somebody arriving at the form for the first time. The
         # diagnostics themselves are *not* re-run unless asked: see the route.
@@ -217,6 +220,33 @@ def index_page(
     )
 
 
+def _playback_urls(base: str, target: str) -> Tuple[Dict[str, str], str, str]:
+    """Every playback URL that can be generated, plus any compressed failure.
+
+    The compressed format has a hard 4,096-byte source limit (it is a wire
+    format, so the limit cannot be raised), while the two older formats have no
+    such bound. A source above that limit is still perfectly playable through
+    them, so a failure is reported *per format* and the older ones are offered -
+    never a 500, and never an empty URL pretending to work.
+
+    Returns ``(urls, compressed_error, selected)``. ``selected`` is the format
+    the page should preselect: compressed normally, legacy in the exceptional
+    case where compression cannot be used.
+    """
+    urls: Dict[str, str] = {}
+    compressed_error = ""
+    try:
+        urls["compressed"] = urlcodec.build_radio_url(base, target)
+    except urlcodec.UrlCodecError as exc:
+        # Narrow on purpose: a codec limit is a user-facing fact, a programming
+        # error must still surface as one.
+        compressed_error = str(exc)
+    for fmt in ("legacy", "query"):
+        urls[fmt] = urlcodec.build_url(base, target, fmt)
+    selected = "compressed" if "compressed" in urls else "legacy"
+    return urls, compressed_error, selected
+
+
 def _passthrough_url(engine: Optional[Dict[str, Any]], base: str, target: str) -> str:
     """The same stream, asked for in the codec that needs no FFmpeg.
 
@@ -232,8 +262,16 @@ def _passthrough_url(engine: Optional[Dict[str, Any]], base: str, target: str) -
     if not engine or not engine.get("kind") or not target:
         return ""
     # The compressed form, because this link is copied into a radio and a
-    # `.m3u8` in the target is exactly what this release exists to avoid.
-    return f"{urlcodec.build_radio_url(base, target)}&codec={engine['kind']}"
+    # `.m3u8` in the target is exactly what this release exists to avoid. The
+    # override goes in an outer query string - `add_controls` picks the right
+    # separator, which `&` alone got wrong for a path-only URL.
+    try:
+        url = urlcodec.build_radio_url(base, target)
+    except urlcodec.UrlCodecError:
+        # Compression cannot carry this source, so recommend the legacy path
+        # instead. `add_controls` handles that shape's separator too.
+        url = urlcodec.build_legacy_url(base, target)
+    return urlcodec.add_controls(url, {"codec": engine["kind"]})
 
 
 def _engine(result: Dict[str, Any], settings: Settings) -> Dict[str, Any]:

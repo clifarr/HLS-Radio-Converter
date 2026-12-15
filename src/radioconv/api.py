@@ -327,6 +327,34 @@ def decode_target(raw: str, query: str = "") -> Optional[str]:
     return candidate
 
 
+def _is_acceptable_source(target: str) -> bool:
+    """Is *target* a syntactically usable ``http(s)`` source URL?
+
+    Deliberately narrow: it answers only "can this be parsed and fetched as
+    HTTP", which is the policy the other source routes already apply. It does
+    not resolve DNS, restrict addresses or re-encode anything - the decoded
+    string is passed to the pipeline exactly as it arrived.
+
+    ``urlsplit`` and the lazy ``.port`` accessor both raise ``ValueError`` on
+    malformed input (an unclosed IPv6 bracket, a non-numeric or out-of-range
+    port), which is why the whole inspection lives inside one guard.
+    """
+    try:
+        parts = urlsplit(target)
+        # Accessing ``port`` is what validates it; ``hostname`` can be None.
+        port = parts.port
+        hostname = parts.hostname
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    if not hostname:
+        return False
+    # urlsplit's own port validation raises before this can be false, but the
+    # range check is stated rather than assumed.
+    return port is None or 1 <= port <= 65535
+
+
 def parse_controls(params: Mapping[str, str]) -> Dict[str, Any]:
     """Read our own query parameter overrides (``br``, ``codec``).
 
@@ -1015,9 +1043,11 @@ def create_app(
             raise HTTPException(status_code=400, detail="malformed compressed URL") from None
         # The token is the whole source, so validate without transforming it:
         # decode_target() would re-decode percent-escapes that are already the
-        # source's own, changing the value under test.
-        parts = urlsplit(target)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
+        # source's own, changing the value under test. A *valid* token can still
+        # hold a syntactically broken URL - an unclosed IPv6 bracket raises in
+        # urlsplit, and a bad port raises lazily on access - so the whole check
+        # is guarded and anything it rejects is a 400, never a 500.
+        if not _is_acceptable_source(target):
             _log_rejection(request, "invalid-url", route="compressed", status=400)
             raise HTTPException(status_code=400, detail="url must be an http(s) URL")
         overrides = parse_controls(request.query_params)

@@ -104,7 +104,7 @@ Default (profile D), captured from a raw socket:
 ```text
 HTTP/1.0 200 OK
 date: Fri, 11 Dec 2026 20:36:22 GMT
-Server: HLS-Radio-Converter/2.4.5.dev4+pr.icecast
+Server: HLS-Radio-Converter/2.4.5.dev5+pr.icecast
 Content-Type: audio/mpeg
 Cache-Control: no-cache, no-store
 Expires: Mon, 26 Jul 1997 05:00:00 GMT

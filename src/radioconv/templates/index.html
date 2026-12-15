@@ -45,6 +45,13 @@ can play.</p>
   <p><strong>Radio URL</strong> - paste this into the radio:</p>
   {# Server-rendered so the page works without JavaScript: every format is
      already on the page, the script only hides the unselected ones. #}
+  {% if compressed_error %}
+  <p class="verdict" data-state="info">
+    The compressed format cannot carry this source: {{ compressed_error }}.
+    The older formats below work unchanged - use one of them for this station.
+    Very long URLs can still be refused by a radio or a proxy.
+  </p>
+  {% endif %}
   <label for="url-format"><strong>URL format</strong></label>
   <select id="url-format" name="format">
     {% for option in url_formats %}
@@ -53,10 +60,10 @@ can play.</p>
   </select>
   <code class="block" id="radio-url" data-url="{{ radio_url }}">{{ radio_url }}</code>
   <p class="muted small">
-    <strong>Compressed</strong> keeps the source URL opaque, which some radios
-    need: a URL containing <code>.m3u8</code> can be mistaken for a playlist even
-    when the response is plain MP3. The other two formats still work and are
-    listed below for anything that prefers them.
+    <strong>Compressed</strong> is the recommended default: it keeps the source
+    URL opaque, which some radios need, because a target containing
+    <code>.m3u8</code> can be mistaken for a playlist even when the response is
+    plain MP3. The other two formats still work and are listed below.
   </p>
   <p>
     <button type="button" id="copy-url" hidden>Copy URL</button>
@@ -188,16 +195,16 @@ can play.</p>
 </section>
 
 <h2>How to use it</h2>
-<p>Give each radio the percent-encoded form of a stream URL. For example:</p>
+<p>Give each radio its playback URL - the compressed form is the default. For
+example:</p>
 <p><code class="block">{{ example_radio_url }}</code></p>
 <p class="muted small">
-  That example uses the compressed format. The legacy
-  <code>/&lt;percent-encoded-url&gt;</code> and
+  The legacy <code>/&lt;percent-encoded-url&gt;</code> and
   <code>/stream?url=...</code> forms still work; use
   <code>radioconv url --format legacy</code> or <code>--format query</code>
-  when you need them.
+  when you need them. The compressed form is usually shorter, and hides the
+  <code>.m3u8</code> that some radios mistake for a playlist.
 </p>
-<p>...or, more readably, <code>{{ base }}/stream?url=&lt;url&gt;</code></p>
 <p class="muted">
   There is no station list to configure: the radio is the configuration, and the
   URL above is all it needs. Optional <code>&amp;name=</code> sets the station

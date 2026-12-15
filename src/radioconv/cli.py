@@ -349,11 +349,23 @@ def cmd_url(args: argparse.Namespace, settings: Settings) -> int:
     host = args.host or settings.public_host or "localhost"
     port = args.port or settings.port
     base = f"http://{host}:{port}"
-    if args.format == "all":
-        for fmt in urlcodec.FORMATS:
-            print(urlcodec.build_url(base, args.url, fmt))
-        return 0
-    print(urlcodec.build_url(base, args.url, args.format))
+    formats = list(urlcodec.FORMATS) if args.format == "all" else [args.format]
+    # Build every requested URL before printing any: a machine-readable command
+    # must not emit a partial answer that a script would take as complete.
+    urls: List[str] = []
+    for fmt in formats:
+        try:
+            urls.append(urlcodec.build_url(base, args.url, fmt))
+        except urlcodec.UrlCodecError as exc:
+            print(f"radioconv: cannot build a {fmt} URL: {exc}", file=sys.stderr)
+            print(
+                "The compressed format is limited to 4096 bytes of source URL. "
+                "Try --format legacy or --format query.",
+                file=sys.stderr,
+            )
+            return 2
+    for url in urls:
+        print(url)
     return 0
 
 

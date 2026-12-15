@@ -7,7 +7,8 @@ even when the response is continuous MP3, and refuse to play it. The source URL
 has to be present somewhere for the converter to know what to fetch, so the fix
 is to make it *opaque*: compress it with a small fixed dictionary and encode the
 result as URL-safe Base64, whose alphabet (``A-Z a-z 0-9 - _``) cannot contain a
-period or the string ``m3u8``.
+period - so the *token* cannot contain ``.m3u8``, which is the string that
+misleads a radio's classifier.
 
 That is compression, not encryption. Anyone can decode the token; the point is
 only that a radio's URL classifier cannot see an HLS-looking string. Never
@@ -38,7 +39,8 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 #: The permanent wire-format version. Not the application version.
 WIRE_VERSION = 1
@@ -364,7 +366,10 @@ def decode_source(token: str) -> str:
         raise UrlCodecError("token is not valid base64url") from exc
     if len(payload) > MAX_COMPRESSED_BYTES:
         raise UrlCodecError("compressed payload too large")
-    # Canonical form: reject unused trailing bits, so one URL has one spelling.
+    # Canonical form: reject unused trailing bits, so one compressed byte
+    # sequence has one Base64 spelling. (The encoder is deterministic, but the
+    # grammar allows other valid codeword sequences for the same URL; those
+    # decode too and are not rejected.)
     if base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=") != token:
         raise UrlCodecError("token is not canonically encoded")
     raw = decompress(payload)
@@ -428,3 +433,23 @@ def build_url(base: str, source: str, fmt: str = "compressed") -> str:
 def all_urls(base: str, source: str) -> Dict[str, str]:
     """Every format, keyed by identifier, for the UI and ``--format all``."""
     return {fmt: build_url(base, source, fmt) for fmt in FORMATS}
+
+
+def add_controls(url: str, controls: Dict[str, Any]) -> str:
+    """Append converter overrides to an already generated playback URL.
+
+    The three formats have different shapes, so the separator is not a detail
+    that can be hard-coded: ``/s/1/<token>`` and the legacy path have no query
+    at all, while ``/stream?url=...`` already has one. Getting this wrong is
+    silent - ``/s/1/TOKEN&codec=adts`` puts the override *inside the token*,
+    where the strict decoder rejects it as a malformed path.
+
+    Values are encoded with :func:`urllib.parse.urlencode`; the path and any
+    existing nested query are left exactly as they are.
+    """
+    from urllib.parse import urlencode
+
+    if not controls:
+        return url
+    separator = "&" if urlsplit(url).query else "?"
+    return f"{url}{separator}{urlencode(controls)}"

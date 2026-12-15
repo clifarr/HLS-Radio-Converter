@@ -3,19 +3,21 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] - experimental tester build `2.4.5.dev4+pr.icecast`
+## [Unreleased] - experimental tester build `2.4.5.dev5+pr.icecast`
 
 ### Added
 
 - **Compressed radio URLs, now the default.** `GET /s/1/<token>` carries the
   source URL compressed with a fixed 254-entry radio dictionary and encoded as
-  unpadded URL-safe Base64, so the request target cannot contain `.m3u8`, a dot
-  or a percent-escape. Some radios - the Pure Elan Connect+ in
+  unpadded URL-safe Base64, so the token cannot contain `.m3u8` or a dot. Some
+  radios - the Pure Elan Connect+ in
   [issue #3](https://github.com/clifarr/HLS-Radio-Converter/issues/3) - treat an
   HLS-looking URL as a playlist even when the response is continuous MP3; round
-  two of the diagnostic probe showed the request target was the only variable
-  that separated working from failing cases. The token is self-contained and
-  stateless: no database, no registration, no key, no redirect. It is
+  two of the diagnostic probe strongly implicated the request target as the
+  only variable separating working from failing cases, though the firmware's
+  exact classifier and this production route are not yet confirmed on
+  hardware. The token is self-contained and stateless: no database, no
+  registration, no key, no redirect. It is
   compression, **not encryption** - anyone can decode it, so it does not protect
   credentials or signed query strings.
 - **Both older forms still work unchanged**: `/<percent-encoded-url>` and
@@ -30,6 +32,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   changed from two lines to one compressed URL; `--format all` prints
   compressed, legacy, query in that order. Scripts that parsed the old two-line
   output need `--format all`.
+- **Fixes from review of the first compressed-URL build.** The passthrough link
+  put its `codec=` override *inside* the token (`/s/1/TOKEN&codec=adts`), which
+  the strict decoder rejected; a shared helper now chooses `?` or `&` per format
+  and the tests parse the URL instead of matching a suffix. A valid token that
+  decoded to a syntactically broken URL (an unclosed IPv6 bracket, a bad port)
+  could raise out of the route as a 500; the whole URL inspection is guarded and
+  answers 400 before anything is fetched. A source above the compressed format's
+  4,096-byte limit now reports that limitation in the page and falls back to the
+  legacy format, and `radioconv url` exits non-zero with a message rather than a
+  traceback. The session-sharing test now holds all three connections open at
+  once and asserts exactly one session and three listeners, and the
+  inner/outer-control test records the origin's request path to prove the nested
+  query arrives unchanged.
 - **`src/radioconv/urlcodec.py`** - the codec, with the frozen v1 dictionary, its
   SHA-256 digest and golden vectors pinned by tests. The wire format is
   versioned (`/s/1/...`): the codebook can never change without a new route

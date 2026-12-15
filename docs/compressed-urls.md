@@ -14,8 +14,15 @@ the diagnostic probe found the request target was the only variable separating
 working from failing cases - the same converter audio played from
 `/bbc-converter.mp3` and failed from every target containing the literal
 `.m3u8`. Percent-encoding does not help: `.`, letters and digits are unreserved,
-so the substring survives. Base64url's alphabet (`A-Z a-z 0-9 - _`) cannot spell
-it.
+so the substring survives. Base64url's alphabet (`A-Z a-z 0-9 - _`) has no
+period, so the **token** cannot contain `.m3u8`.
+
+That is a statement about the token, not about the whole URL: a hostname or an
+outer `name=` control chosen by the user could still contain a dot, though
+neither can contain `.m3u8` unless the operator puts it there. The classifier
+has been observed to react to the *source* being visible; the exact internal
+mechanism is not proved, and the production route has not yet been confirmed on
+hardware.
 
 This is **compression, not encryption**. Anyone can decode a token, so it does
 not protect credentials, tokens or signed query strings. A URL containing a
@@ -57,9 +64,12 @@ printable ASCII character has a single-byte codeword, so an unusual character
 never needs an escape. Decoding concatenates bytes and decodes UTF-8 **once**,
 strictly, with no normalisation.
 
-Base64url, no padding, canonical form enforced: one URL has exactly one
-spelling. A token that sets unused trailing bits, uses the standard Base64
-alphabet, or would decode past the limits is rejected.
+Base64url, no padding, canonical form enforced: one compressed byte sequence
+has exactly one Base64 spelling, so a token that sets unused trailing bits is
+rejected. The encoder is deterministic, so the same URL always produces the
+same token - but the grammar does allow other valid codeword sequences for the
+same URL, and those decode too. A token using the standard Base64 alphabet, or
+one that would decode past the limits, is rejected.
 
 Limits, checked before the work they bound: 4,096 decompressed bytes, 8,192
 compressed bytes, 10,923 token characters, and the expanded byte count checked
@@ -101,11 +111,14 @@ candidate codebook, not an optimum, and it was frozen before release because
 compatibility matters more than a few bytes.
 
 `tests/test_urlcodec.py` measures full emitted URL length, including the route
-and version, against the two older formats on a locally generated corpus - no
-third-party station list is bundled or downloaded. Typical radio URLs shrink by
-roughly half against the percent-encoded form; the token is also shorter than
-plain Base64 of the source because most of it matches a dictionary entry. A rare
-incompressible URL can grow: opaque syntax is the point, not always winning.
+and version, against the two older formats on a **locally generated** corpus - no
+third-party station list is bundled or downloaded. That is a synthetic check of
+the encoder, not an independent real-world benchmark: the dictionary was seeded
+from public radio listings, so a held-out corpus would be the honest measure and
+has not been run. Typical radio URLs shrink by roughly half against the
+percent-encoded form; the token is also shorter than plain Base64 of the source
+because most of it matches a dictionary entry. A rare incompressible URL can
+grow: opaque syntax is the point, not always winning.
 
 ## Using it
 
@@ -119,9 +132,15 @@ incompressible URL can grow: opaque syntax is the point, not always winning.
 ## Limitations
 
 - The radio side is **not yet confirmed on hardware**. Round two of the probe
-  implicated the URL, but a normal build has not been tested on the Pure.
-- A token is as long as it is; very long source URLs make very long playback
-  URLs, and a proxy or client may have its own length limit. The server bound is
-  not a transport guarantee.
+  strongly implicated `.m3u8`-based URL classification on this Pure, but the
+  firmware's exact mechanism is not proved and a normal build has not been
+  tested there. Do not assume every similar radio behaves this way.
+- The compressed format has a hard **4,096-byte** source limit (UTF-8 bytes).
+  Above it the format is unavailable rather than silently truncated: the web UI
+  says so and offers the older formats, and `radioconv url` exits non-zero with
+  a message. Those older formats have no such bound, though a radio or proxy may
+  have its own URL-length limit.
+- A token is as long as it is, and the server bound is not a transport
+  guarantee.
 - Compression is not authentication: there is no checksum, so a corrupted token
   is caught only by the UTF-8, URL and control-character checks.

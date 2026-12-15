@@ -10,23 +10,32 @@ ones that actually protect compatibility.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import random
+import re
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
+from functools import partial
+from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from typing import Any, Dict, List
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 import uvicorn
-from conftest import _free_port
+from conftest import _free_port, build_hls, has_ffmpeg
+from fastapi.responses import PlainTextResponse
 from fastapi.testclient import TestClient
 
+from radioconv import api as api_mod
+from radioconv import ffmpeg as ffmpeg_mod
 from radioconv import urlcodec
 from radioconv.api import create_app
 from radioconv.config import Settings
@@ -202,28 +211,25 @@ def test_decoding_rejects_control_characters():
 
 
 def test_decoding_rejects_non_canonical_trailing_bits():
-    """One URL has one spelling: unused trailing bits are rejected.
+    """Unused trailing bits are rejected, deterministically.
 
-    Base64 leaves 2 or 4 bits unused when the payload length is 1 or 2 mod 3.
+    Base64 leaves 2 or 4 bits unused when the payload length is 2 or 1 mod 3.
     A token that sets one of those bits decodes to the same bytes but is a
-    different string, so it must not be accepted as a second spelling.
+    different string, so it must not be accepted as a second spelling. The
+    payload is constructed here rather than borrowed from an incidental URL, so
+    the case cannot quietly start skipping.
     """
-    token = encode_source("http://a.b/c.m3u8")
-    assert len(token) % 4 in (0, 2, 3)
-    if len(token) % 4 == 0:
-        pytest.skip("this token has no unused trailing bits")  # ty: ignore[too-many-positional-arguments]
-    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-    payload = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
-    canonical = base64.urlsafe_b64encode(payload).decode().rstrip("=")
-    assert canonical == token
-    last = alphabet.index(token[-1])
-    # The lowest bit of the final character is unused for a 2-mod-3 payload.
-    altered = token[:-1] + alphabet[last | 1]
-    if altered == token:
-        pytest.skip("last character already has the unused bit set")  # ty: ignore[too-many-positional-arguments]
-    assert base64.urlsafe_b64decode(altered + "=" * (-len(altered) % 4)) == payload
-    with pytest.raises(UrlCodecError):
-        decode_source(altered)
+    for payload in (b"\x41\x42", b"\x41\x42\x43\x44\x45"):
+        assert len(payload) % 3 in (1, 2)
+        token = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+        assert decode_source(token) or True  # decodes (or raises) on its own terms
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        last = alphabet.index(token[-1])
+        altered = token[:-1] + alphabet[last | 1]
+        assert altered != token
+        assert base64.urlsafe_b64decode(altered + "=" * (-len(altered) % 4)) == payload
+        with pytest.raises(UrlCodecError):
+            decode_source(altered)
 
 
 def test_decoding_rejects_oversized_payloads():
@@ -386,11 +392,35 @@ def test_the_index_page_example_uses_the_compressed_form():
 
 
 def test_the_web_passthrough_link_is_compressed_and_keeps_the_codec():
-    engine = {"kind": "adts"}
-    url = _passthrough_url(engine, "http://pi:8123", BBC_SOURCE)
-    assert "/s/1/" in url and url.endswith("&codec=adts")
-    assert ".m3u8" not in url
+    """The override must be an outer query, not part of the token.
+
+    `&codec=` on a path-only URL puts the text inside the path, where the strict
+    decoder rejects it - so this parses the URL rather than matching a suffix.
+    """
+    url = _passthrough_url({"kind": "adts"}, "http://pi:8123", BBC_SOURCE)
+    parts = urlsplit(url)
+    assert parts.path == f"/s/1/{encode_source(BBC_SOURCE)}"
+    assert parts.query == "codec=adts"
+    assert parse_qs(parts.query) == {"codec": ["adts"]}
+    assert decode_source(parts.path.rsplit("/", 1)[1]) == BBC_SOURCE
+    assert ".m3u8" not in parts.path
+    # The source's own query survives intact inside the token.
+    assert "station=bbc_radio_newcastle" in decode_source(parts.path.rsplit("/", 1)[1])
+
+
+def test_the_passthrough_link_works_for_both_codecs():
+    for kind in ("mp3", "adts"):
+        url = _passthrough_url({"kind": kind}, "http://pi:8123", BBC_SOURCE)
+        parts = urlsplit(url)
+        assert parts.query == f"codec={kind}"
+        assert decode_source(parts.path.rsplit("/", 1)[1]) == BBC_SOURCE
+
+
+def test_no_passthrough_link_without_a_usable_engine():
     assert _passthrough_url(None, "http://pi:8123", BBC_SOURCE) == ""
+    assert _passthrough_url({}, "http://pi:8123", BBC_SOURCE) == ""
+    assert _passthrough_url({"kind": None}, "http://pi:8123", BBC_SOURCE) == ""
+    assert _passthrough_url({"kind": "adts"}, "http://pi:8123", "") == ""
 
 
 # ------------------------------------------------------------ streaming (real)
@@ -447,45 +477,142 @@ def _read_stream(url: str, *, want: int = 8192, timeout: float = 15.0) -> bytes:
 
 
 def test_all_three_forms_stream_the_same_audio(url_server, hls_server):
-    """One source, three targets, one pipeline: the bytes must agree."""
+    """One source, three targets, **one** pipeline - held open at the same time.
+
+    Sequential requests prove little: the first listener may have detached, and
+    a second pipeline would look the same as a shared one. So all three
+    connections are opened and read concurrently, and the metrics are sampled
+    while all three are attached.
+    """
     _aac, mp3 = hls_server
     if not mp3:
         pytest.skip("no mp3 fixture")  # ty: ignore[too-many-positional-arguments]
     source = mp3 + "?station=bbc_radio_newcastle&bitrate=320000"
-    compressed = _read_stream(build_radio_url(url_server, source) + "?codec=mp3&br=128k")
-    legacy = _read_stream(build_legacy_url(url_server, source) + "?codec=mp3&br=128k")
-    query = _read_stream(build_query_url(url_server, source) + "?codec=mp3&br=128k")
-    for name, response in (("compressed", compressed), ("legacy", legacy), ("query", query)):
-        head, _, body = response.partition(b"\r\n\r\n")
-        assert head.startswith(b"HTTP/1.0 200 OK"), (name, head[:60])
-        assert b"Transfer-Encoding" not in head and b"Content-Length" not in head
-        assert body, name
-    # The same station is one session, not three: live audio differs between
-    # listeners (each attaches at a different point), so the pipeline count is
-    # the honest evidence of session sharing.
-    with urllib.request.urlopen(f"{url_server}/metrics.json", timeout=10) as handle:
-        streams = json.load(handle)["streams"]
-    assert streams["sessions"] <= 2, streams
-    for name, response in (("compressed", compressed), ("legacy", legacy), ("query", query)):
-        body = response.partition(b"\r\n\r\n")[2]
+    controls = {"codec": "mp3", "br": "128k"}
+    # The query form already has a query string; add_controls picks the right
+    # separator, which a hard-coded "?" would get wrong (and corrupt `url`).
+    targets = {
+        "compressed": urlcodec.add_controls(build_radio_url(url_server, source), controls),
+        "legacy": urlcodec.add_controls(build_legacy_url(url_server, source), controls),
+        "query": urlcodec.add_controls(build_query_url(url_server, source), controls),
+    }
+    # Parsed explicitly: a malformed query would otherwise "work" by accident.
+    for name, target in targets.items():
+        parts = urlsplit(target)
+        query = parse_qs(parts.query)
+        assert query.get("codec") == ["mp3"], (name, parts.query)
+        assert query.get("br") == ["128k"], (name, parts.query)
+    assert len(parse_qs(urlsplit(targets["query"]).query).get("url", [])) == 1
+
+    sockets: List[socket.socket] = []
+    try:
+        for target in targets.values():
+            parts = urlsplit(target)
+            assert parts.hostname and parts.port
+            sock = socket.create_connection((parts.hostname, parts.port), timeout=20)
+            request = parts.path + (("?" + parts.query) if parts.query else "")
+            sock.sendall(f"GET {request} HTTP/1.0\r\nUser-Agent: test\r\n\r\n".encode())
+            sockets.append(sock)
+
+        bodies: Dict[str, bytes] = {}
+        for (name, _target), sock in zip(targets.items(), sockets):
+            sock.settimeout(20)
+            data = b""
+            while len(data.partition(b"\r\n\r\n")[2]) < 8192:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            assert head.startswith(b"HTTP/1.0 200 OK"), (name, head[:60])
+            assert b"Transfer-Encoding" not in head and b"Content-Length" not in head
+            assert body, name
+            bodies[name] = body
+
+        # Sampled while all three listeners are still attached.
+        with urllib.request.urlopen(f"{url_server}/metrics.json", timeout=10) as handle:
+            streams = json.load(handle)["streams"]
+        assert streams["sessions"] == 1, streams
+        assert streams["listeners"] == 3, streams
+    finally:
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.close()
+
+    # Audio differs between listeners joining at different positions, so check
+    # decodability rather than byte equality.
+    for name, body in bodies.items():
         assert body[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xfa"), name
 
 
-def test_inner_and_outer_controls_stay_separate(url_server, hls_server):
-    """A source query that *looks* like an override must not be one."""
-    _aac, mp3 = hls_server
-    if not mp3:
-        pytest.skip("no mp3 fixture")  # ty: ignore[too-many-positional-arguments]
-    # The source carries its own codec/name/br parameters; the outer query sets
-    # the real override. The token must preserve the former and the route the
-    # latter, independently.
-    source = mp3 + "?codec=aac&br=64k&name=Inner%20Name"
-    url = build_radio_url(url_server, source) + "?codec=mp3&name=Outer%20Name"
+@pytest.fixture
+def recording_hls(tmp_path):
+    """Serve a fresh MP3 fixture from a server that records exact request paths.
+
+    Without this, "the inner query was preserved" is unverifiable: the shared
+    fixture server ignores query strings, so a mangled one would look identical.
+    The files are built here so the served directory is a real path, not the
+    URL path of another fixture.
+    """
+    if not has_ffmpeg():
+        pytest.skip("ffmpeg is not available")  # ty: ignore[too-many-positional-arguments]
+    if "libmp3lame" not in ffmpeg_mod.encoders():
+        pytest.skip("this ffmpeg build has no libmp3lame")  # ty: ignore[too-many-positional-arguments]
+    root = tmp_path / "mp3"
+    build_hls(root, "mp3")
+    seen: List[str] = []
+
+    class Handler(SimpleHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(self.path)
+            # Record the query, then serve the file it belongs to: the stock
+            # handler would look for a file literally named "index.m3u8?...".
+            self.path = urlsplit(self.path).path
+            super().do_GET()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            """Silence the fixture."""
+
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = Server(("127.0.0.1", 0), partial(Handler, directory=str(root)))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/index.m3u8", seen
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_inner_and_outer_controls_stay_separate(url_server, recording_hls):
+    """The source's own query reaches the origin; outer controls drive output.
+
+    The inner parameters are chosen to *disagree* with the outer ones, so a
+    missing or misparsed override cannot pass by coincidence.
+    """
+    base_source, seen = recording_hls
+    # The station is MP3, so the outer AAC request forces a transcode - which is
+    # what makes the outer bitrate observable. Every inner value disagrees with
+    # the outer one, so nothing can match by coincidence.
+    inner_query = "codec=mp3&br=192k&name=Inner%20Name&station=bbc_radio_newcastle"
+    source = f"{base_source}?{inner_query}"
+    outer = {"codec": "aac", "br": "64k", "name": "Outer Name"}
+    url = urlcodec.add_controls(build_radio_url(url_server, source), outer)
     response = _read_stream(url)
     head, _, body = response.partition(b"\r\n\r\n")
     assert head.startswith(b"HTTP/1.0 200 OK")
-    assert b"icy-name:Outer Name" in head
+    # Outer controls decided the output...
+    assert b"Content-Type: audio/aac" in head, head[:400]
+    assert b"icy-name:Outer Name" in head, head[:400]
+    assert b"icy-br:64" in head, head[:400]
     assert body
+    # ...and the origin saw the inner query exactly as it was written.
+    playlist_requests = [path for path in seen if path.startswith("/index.m3u8")]
+    assert playlist_requests, seen
+    assert playlist_requests[0] == f"/index.m3u8?{inner_query}", playlist_requests[0]
 
 
 def test_the_compressed_url_is_directly_playable(url_server, hls_server):
@@ -532,3 +659,212 @@ def test_encode_and_decode_are_negligible_next_to_streaming():
         decode_source(encode_source(url))
     elapsed = time.perf_counter() - started
     assert elapsed < 2.0, f"codec took {elapsed:.2f}s for {len(corpus)} round trips"
+
+
+# ------------------------------------------------- malformed decoded sources
+MALFORMED_SOURCES = [
+    "http://[::1/live.m3u8",  # unclosed IPv6 bracket: urlsplit raises
+    "http://example.com:abc/live.m3u8",  # non-numeric port
+    "http://example.com:99999/live.m3u8",  # out of range
+    "http:///live.m3u8",  # no hostname
+    "ftp://example.com/live.m3u8",  # unsupported scheme
+    "file:///etc/passwd",
+    "not a url at all",
+    "//example.com/live.m3u8",
+]
+
+
+@pytest.mark.parametrize("source", MALFORMED_SOURCES)
+def test_a_valid_token_with_a_broken_url_is_a_400_not_a_500(source: str, tmp_path):
+    """A token can be well-formed and still decode to an unusable URL.
+
+    ``urlsplit`` raises on an unclosed IPv6 bracket and the port is validated
+    lazily, so both have to be inside the guard - otherwise a crafted token
+    turns a 400 into a 500.
+    """
+    app = create_app(_settings(tmp_path))
+    with TestClient(app, raise_server_exceptions=True) as client:
+        response = client.get(f"/s/1/{encode_source(source)}")
+        assert response.status_code == 400, (source, response.status_code)
+        assert "m3u8" not in response.text
+        assert "example.com" not in response.text
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "http://example.com:8080/live.m3u8",
+        "https://[2001:db8::1]:8443/x.m3u8",
+        "https://[::1]/x.m3u8",
+        "http://host/x.m3u8?a=1&a=2&b=%2F%23",
+    ],
+)
+def test_valid_sources_with_ports_and_ipv6_are_accepted(source: str):
+    """The validator must not reject what the existing routes accept."""
+    from radioconv.api import _is_acceptable_source
+
+    assert _is_acceptable_source(source) is True
+
+
+def test_a_rejected_url_never_reaches_the_pipeline(tmp_path, monkeypatch):
+    """Status alone is not enough: nothing may be attached or started."""
+    calls: List[str] = []
+
+    async def fake_stream(*args: Any, **kwargs: Any):
+        calls.append(str(kwargs.get("primary_url")))
+        raise AssertionError("the pipeline must not be reached")
+
+    monkeypatch.setattr(api_mod, "_stream", fake_stream)
+    app = create_app(_settings(tmp_path))
+    with TestClient(app) as client:
+        for source in ("http://[::1/x.m3u8", "http://h:abc/x.m3u8", "ftp://h/x"):
+            assert client.get(f"/s/1/{encode_source(source)}").status_code == 400
+    assert calls == []
+
+
+def test_a_valid_source_reaches_the_pipeline_byte_for_byte(tmp_path, monkeypatch):
+    seen: List[str] = []
+
+    async def fake_stream(*args: Any, **kwargs: Any):
+        seen.append(kwargs["primary_url"])
+        return PlainTextResponse("ok")
+
+    monkeypatch.setattr(api_mod, "_stream", fake_stream)
+    app = create_app(_settings(tmp_path))
+    source = "http://host/live.m3u8?a=%2F&b=%253d&a=2&Name=Mixed"
+    with TestClient(app) as client:
+        assert client.get(f"/s/1/{encode_source(source)}").status_code == 200
+    assert seen == [source]
+
+
+# ------------------------------------------- oversized source (web and CLI)
+def _source_of_exact_bytes(total: int) -> str:
+    prefix = "http://example.com/"
+    return prefix + "x" * (total - len(prefix))
+
+
+def test_the_codec_boundary_is_measured_in_utf8_bytes():
+    at_limit = _source_of_exact_bytes(MAX_SOURCE_BYTES)
+    assert len(at_limit.encode("utf-8")) == MAX_SOURCE_BYTES
+    token = encode_source(at_limit)
+    assert decode_source(token) == at_limit
+    with pytest.raises(UrlCodecError):
+        encode_source(_source_of_exact_bytes(MAX_SOURCE_BYTES + 1))
+    # A non-ASCII source hits the limit sooner: the bound is bytes, not chars.
+    unicode_source = "http://example.com/" + "é" * (MAX_SOURCE_BYTES // 2)
+    assert len(unicode_source) < MAX_SOURCE_BYTES
+    assert len(unicode_source.encode("utf-8")) >= MAX_SOURCE_BYTES
+    with pytest.raises(UrlCodecError):
+        encode_source(unicode_source)
+
+
+def test_the_web_page_falls_back_when_compression_cannot_carry_the_source():
+    settings = Settings(
+        host="127.0.0.1", port=8123, log_level="WARNING", public_host="192.168.1.82:8123"
+    )
+    oversized = _source_of_exact_bytes(MAX_SOURCE_BYTES + 1)
+    with TestClient(create_app(settings)) as client:
+        page = client.get("/", params={"url": oversized}).text
+        assert "cannot carry this source" in page
+        assert "4096" in page or "source URL too long" in page
+        # No compressed option and no compressed URL for *this* source; the
+        # `/s/1/` that remains is the unrelated example further down the page.
+        assert 'value="compressed"' not in page
+        assert f"/s/1/{encode_source(BBC_SOURCE)}" not in page
+        selected = re.search(r'id="radio-url" data-url="([^"]+)"', page)
+        assert selected, "no selected URL rendered"
+        assert selected.group(1) == build_legacy_url("http://192.168.1.82:8123", oversized)
+        assert 'value="legacy" selected' in page
+        assert build_legacy_url("http://192.168.1.82:8123", oversized) in page
+        assert build_query_url("http://192.168.1.82:8123", oversized) in page
+        # A normal source still defaults to compressed.
+        normal = client.get("/", params={"url": BBC_SOURCE}).text
+        assert 'value="compressed" selected' in normal
+        assert "cannot carry this source" not in normal
+
+
+def test_the_web_passthrough_falls_back_to_the_legacy_shape():
+    oversized = _source_of_exact_bytes(MAX_SOURCE_BYTES + 1)
+    url = _passthrough_url({"kind": "adts"}, "http://pi:8123", oversized)
+    parts = urlsplit(url)
+    assert parts.path.startswith("/http%3A%2F%2F")
+    assert parts.query == "codec=adts"
+
+
+def test_the_cli_rejects_an_oversized_source_without_partial_output():
+    oversized = _source_of_exact_bytes(MAX_SOURCE_BYTES + 1)
+    for extra in ([], ["--format", "compressed"], ["--format", "all"]):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "radioconv",
+                "url",
+                "--host",
+                "h",
+                "--port",
+                "1",
+                *extra,
+                oversized,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode != 0, extra
+        assert result.stdout == "", (extra, result.stdout[:200])
+        assert "4096" in result.stderr and "--format legacy" in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+def test_the_cli_still_prints_the_older_formats_for_an_oversized_source():
+    oversized = _source_of_exact_bytes(MAX_SOURCE_BYTES + 1)
+    for fmt, builder in (("legacy", build_legacy_url), ("query", build_query_url)):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "radioconv",
+                "url",
+                "--host",
+                "h",
+                "--port",
+                "1",
+                "--format",
+                fmt,
+                oversized,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == builder("http://h:1", oversized)
+
+
+# ------------------------------------------------------- control appending
+def test_add_controls_handles_all_three_shapes():
+    base = "http://pi:8123"
+    source = "http://h/a.m3u8?x=%2F&x=%25&y=%253d"
+    controls = {"codec": "adts", "br": "128k", "name": "A Name"}
+    for fmt in ("compressed", "legacy"):
+        url = urlcodec.add_controls(urlcodec.build_url(base, source, fmt), controls)
+        parts = urlsplit(url)
+        assert parts.query and "?" in url and url.count("?") == 1, (fmt, url)
+        assert parse_qs(parts.query) == {
+            "codec": ["adts"],
+            "br": ["128k"],
+            "name": ["A Name"],
+        }
+        # The path is untouched by the helper.
+        assert url.startswith(urlcodec.build_url(base, source, fmt) + "?")
+    # The query form already has a query: `&`, and `url` is preserved verbatim.
+    query_url = urlcodec.add_controls(urlcodec.build_url(base, source, "query"), controls)
+    parts = urlsplit(query_url)
+    assert query_url.startswith(urlcodec.build_url(base, source, "query") + "&")
+    parsed = parse_qs(parts.query)
+    assert parsed["url"] == [source]
+    assert parsed["codec"] == ["adts"]
+    assert urlcodec.add_controls(query_url, {}) == query_url
