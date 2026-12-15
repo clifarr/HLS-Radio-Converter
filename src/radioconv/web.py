@@ -190,13 +190,15 @@ def index_page(
         # the older formats and selects one, rather than an empty URL that looks
         # like a bug.
         compressed_error=compressed_error,
+        compressed_available="compressed" in urls,
         url_formats=[
             {
                 "id": fmt,
                 "label": urlcodec.FORMAT_LABELS[fmt],
+                "short": urlcodec.FORMAT_SHORT_LABELS[fmt],
                 # Only formats that actually produced a URL are offered.
                 "url": urls[fmt],
-                "recommended": fmt == selected,
+                "selected": fmt == selected,
             }
             for fmt in urlcodec.FORMATS
             if fmt in urls

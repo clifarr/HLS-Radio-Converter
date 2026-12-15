@@ -375,11 +375,36 @@ def test_the_index_page_offers_all_three_formats_with_compressed_default():
     assert build_radio_url(base, BBC_SOURCE) in page
     assert build_legacy_url(base, BBC_SOURCE) in page
     assert build_query_url(base, BBC_SOURCE) in page
-    # Compressed is the one marked selected, and the one the play link uses.
-    assert 'value="compressed" selected' in page
+    # Compressed is the one checked, and the one the play link uses.
+    assert 'value="compressed" checked' in page
     assert f'href="{build_radio_url(base, BBC_SOURCE)}"' in page
     # The page never claims the token is secret.
     assert "not encryption" in page.lower() or "compressed" in page.lower()
+
+
+def test_the_format_choice_is_a_segmented_radio_group_not_a_dropdown():
+    """Three options deserve a visible control, not a menu that hides two.
+
+    The inputs are real radios (so keyboard and screen readers work) and the
+    group is hidden until the script that swaps the URL has run, so a
+    no-JavaScript page never shows a picker that does nothing.
+    """
+    settings = Settings(
+        host="127.0.0.1", port=8123, log_level="WARNING", public_host="192.168.1.82:8123"
+    )
+    with TestClient(create_app(settings)) as client:
+        page = client.get("/", params={"url": BBC_SOURCE}).text
+    assert "<select" not in page
+    assert page.count('type="radio" name="format"') == 3
+    for fmt in ("compressed", "legacy", "query"):
+        assert f'id="format-{fmt}" value="{fmt}"' in page
+        assert f'<label for="format-{fmt}">' in page
+    assert 'value="compressed" checked' in page
+    assert 'value="legacy" checked' not in page
+    assert 'id="format-picker" hidden' in page
+    # The script reveals it only after wiring the change handler.
+    assert "picker.hidden = false" in page
+    assert 'picker.addEventListener("change", apply)' in page
 
 
 def test_the_index_page_example_uses_the_compressed_form():
@@ -774,12 +799,15 @@ def test_the_web_page_falls_back_when_compression_cannot_carry_the_source():
         selected = re.search(r'id="radio-url" data-url="([^"]+)"', page)
         assert selected, "no selected URL rendered"
         assert selected.group(1) == build_legacy_url("http://192.168.1.82:8123", oversized)
-        assert 'value="legacy" selected' in page
+        assert 'value="legacy" checked' in page
+        # The recommendation paragraph is about compressed; with compressed
+        # unavailable it would point at an option that is not on the page.
+        assert "is the recommended default" not in page
         assert build_legacy_url("http://192.168.1.82:8123", oversized) in page
         assert build_query_url("http://192.168.1.82:8123", oversized) in page
         # A normal source still defaults to compressed.
         normal = client.get("/", params={"url": BBC_SOURCE}).text
-        assert 'value="compressed" selected' in normal
+        assert 'value="compressed" checked' in normal
         assert "cannot carry this source" not in normal
 
 

@@ -3,7 +3,7 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] - experimental tester build `2.4.5.dev5+pr.icecast`
+## [Unreleased] - experimental tester build `2.4.5.dev6+pr.icecast`
 
 ### Added
 
@@ -24,10 +24,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `/stream?url=...`, including their tolerated double-encoded and raw-query
   variants. All three decode to the same source and join the same live session.
 - **A format selector in the web UI**, defaulting to compressed, with all three
-  URLs generated server-side from one source so switching never re-probes. The
-  page works without JavaScript (all formats are listed) and the copy button
-  degrades to selecting the text. The example URL and the passthrough link now
-  use the compressed form too.
+  URLs generated server-side from one source so switching never re-probes. It is
+  a segmented control (three pills built on real radio inputs, so arrow keys and
+  screen readers work) rather than a drop-down, which hid two of the three
+  options behind a click. The control is revealed by script; without JavaScript
+  the default URL and the "All formats" list are still there, and the copy
+  button degrades to selecting the text. The example URL and the passthrough
+  link now use the compressed form too.
 - **`radioconv url --format {compressed,legacy,query,all}`**. The default output
   changed from two lines to one compressed URL; `--format all` prints
   compressed, legacy, query in that order. Scripts that parsed the old two-line

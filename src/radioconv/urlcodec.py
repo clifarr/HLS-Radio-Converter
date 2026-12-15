@@ -418,6 +418,15 @@ FORMAT_LABELS = {
     "query": "Query string",
 }
 
+#: Short labels for the page's segmented control. The full label with
+#: "(recommended)" is too long for a segment, and the page says in prose which
+#: format is recommended - the list of all formats keeps the full labels.
+FORMAT_SHORT_LABELS = {
+    "compressed": "Compressed",
+    "legacy": "Legacy (v1)",
+    "query": "Query string",
+}
+
 
 def build_url(base: str, source: str, fmt: str = "compressed") -> str:
     """The playback URL for *source* in *fmt*."""

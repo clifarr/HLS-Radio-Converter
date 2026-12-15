@@ -122,9 +122,11 @@ grow: opaque syntax is the point, not always winning.
 
 ## Using it
 
-- **Web UI:** the converter page has a format selector, defaulting to
-  compressed, and lists all three so the page works without JavaScript. The copy
-  button falls back to selecting the text.
+- **Web UI:** the converter page has a segmented control (three pills built on
+  real radio inputs, so arrow keys, focus and screen readers work), defaulting
+  to compressed. It is revealed by script; without JavaScript the default URL
+  and the "All formats" list are still there. The copy button falls back to
+  selecting the text.
 - **CLI:** `radioconv url '<m3u8-url>' --host <ip>` prints the compressed URL.
   `--format legacy`, `--format query` or `--format all` print the others.
 - **API:** `GET /s/1/<token>`; overrides go in the outer query string.
