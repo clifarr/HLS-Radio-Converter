@@ -1011,13 +1011,23 @@ async def test_the_reserve_keeps_the_start_up_burst_until_it_has_played_out():
     )
 
 
-async def test_the_reserve_falls_back_to_preroll_after_the_start_up_burst():
-    """The extra retention is a window, not a permanent memory increase.
+async def test_the_reserve_keeps_covering_the_start_up_lag_after_the_burst():
+    """The lag a start-up burst creates does not decay, so neither may the reserve.
 
-    Once the burst has been played out a joining listener wants the usual
-    couple of seconds of cushion, not half a minute of latency - and a stale
-    join floor must never be able to pin a growing amount of audio on a
-    service that runs for months.
+    This replaces an earlier contract that trimmed the reserve back to
+    ``preroll_seconds`` once a wall-clock window closed. That was wrong: a
+    radio served the burst plays tens of seconds behind the production edge
+    *for as long as it stays connected*, because production and playback both
+    run at realtime. Trimming the reserve then threw away exactly the audio its
+    next connection needed.
+
+    Measured on the real service (2026-12-11, microwave interference): the
+    rejoin logged ``reserve_pieces=18 primed=18`` while the departing
+    listener's floor sat **475 KB (30 s)** behind the production edge, so ~20 s
+    of audio vanished between two consecutive connections. The reconnect then
+    started with 9.2 s instead of 30 s, drained in 6.5 s, and was closed by the
+    listener watchdog - and every reconnect reproduced it, so the radio never
+    recovered without being power-cycled.
     """
 
     settings = fast_settings(queue_chunks=128, chunk_size=8192)
@@ -1027,17 +1037,55 @@ async def test_the_reserve_falls_back_to_preroll_after_the_start_up_burst():
     for _ in range(88):
         session._fan_out(b"a" * 8192)
 
-    # The burst has been playing out for longer than it is long.
+    # Long past the old window: the burst is over, but its lag is still real.
     session.pipeline.stats.started_at -= (
-        session.pipeline.stats.startup_seconds + settings.preroll_seconds + 5.0
+        session.pipeline.stats.startup_seconds + settings.preroll_seconds + 300.0
     )
     session._fan_out(b"a" * 8192)
 
     rate = settings.bitrate / 8.0
     held = session._reserve_bytes / rate
-    assert held <= settings.preroll_seconds + 1.0, (
-        f"the reserve still holds {held:.1f} s after the start-up window "
-        f"closed, so a new listener would be served that much latency"
+    assert held >= session.pipeline.stats.startup_seconds, (
+        f"the reserve holds only {held:.1f} s of a "
+        f"{session.pipeline.stats.startup_seconds:.0f} s start-up burst after "
+        "the window closed, so the next connection jumps forward by the "
+        "difference and is then starved by the listener watchdog"
+    )
+    # Still bounded: a fixed number of seconds, not something that grows.
+    assert held <= session.pipeline.stats.startup_seconds + settings.preroll_seconds + 1.0
+
+
+async def test_the_reserve_always_covers_two_segments_of_the_station_cadence():
+    """A ten-second station empties its listeners' queues every ten seconds.
+
+    That is not a fault: the next interval has not been produced yet. So the
+    reserve has to hold at least a cadence before a rejoin can resume, and two
+    because priming happens exactly at the moment the queue is empty.
+
+    Measured on radiom2o (10 s segments, 128 kbit/s): with the reserve at
+    ``preroll_seconds`` (10 s) a rejoin was primed with 9.2 s, drained to zero
+    in 6.5 s and was closed by the listener watchdog; the reconnect got the
+    same shortfall, so the cycle never ended.
+    """
+
+    settings = fast_settings(queue_chunks=128, chunk_size=8192)
+    session = session_mod.StreamSession(settings, "key", ["http://x/one.m3u8"])
+    session.pipeline.stats.target_duration = 10.0
+    session.pipeline.stats.startup_seconds = 0.0
+
+    for _ in range(200):  # far more than any bound, so the limit is what trims
+        session._fan_out(b"a" * 8192)
+
+    rate = settings.bitrate / 8.0
+    held = session._reserve_bytes / rate
+    assert held >= 2 * session.pipeline.stats.target_duration - 1.0, (
+        f"the reserve holds {held:.1f} s on a station that publishes every "
+        f"{session.pipeline.stats.target_duration:.0f} s: a rejoin is primed "
+        "into the gap between bursts and starves"
+    )
+    assert held <= 2 * session.pipeline.stats.target_duration + 1.0, (
+        f"the reserve holds {held:.1f} s, more than two segments: memory for "
+        "audio no listener needs"
     )
 
 

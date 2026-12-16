@@ -561,6 +561,62 @@ def test_the_watchdog_fires_only_past_the_threshold():
     )
 
 
+def test_the_watchdog_never_fires_while_the_listener_still_has_audio_queued():
+    """A gap in *releases* is not the same thing as a starved radio.
+
+    The pacer deliberately holds chunks back to keep a radio at realtime, so a
+    release gap can be long while the radio is happily playing from its own
+    buffer. Measured on the real service during the 2026-12-11 regression:
+    gaps of **1.08 s, 1.46 s and 3.06 s** were all observed with **18 pieces
+    still queued**. Closing there destroys a working buffer, and the reconnect
+    it forces is what turned one interference stall into a permanent loop.
+    """
+    session = _bare_session()
+    s = settings()
+
+    assert stall_watchdog_due(3.06, session, s, now=100.0, queue_empty=False) is False, (
+        "closed a connection whose listener still had audio to play"
+    )
+    assert stall_watchdog_due(3.06, session, s, now=100.0, queue_empty=True) is True, (
+        "did not fire on a 3 s gap with an empty queue"
+    )
+
+
+def test_the_watchdog_threshold_is_raised_to_the_station_cadence():
+    """A threshold below the segment cadence fires at every burst boundary.
+
+    A live station publishes one segment per ``#EXT-X-TARGETDURATION``, so
+    between bursts there is legitimately nothing to release. On radiom2o
+    (10 s segments) the measured gaps that closed connections clustered at
+    **1.00-1.38 s** - jitter around a boundary, not a stall. Half the cadence
+    keeps the 1.0 s default in force for short-segment stations while giving a
+    ten-second station 5.0 s.
+    """
+    session = _bare_session()
+    session.pipeline.stats.target_duration = 10.0
+    s = settings()
+
+    assert stall_watchdog_due(1.0, session, s, now=100.0) is False, (
+        "fired at 1.0 s on a station whose cadence is 10 s"
+    )
+    assert stall_watchdog_due(1.38, session, s, now=100.0) is False, (
+        "fired on the largest gap measured during the regression"
+    )
+    assert stall_watchdog_due(4.9, session, s, now=100.0) is False, (
+        "fired just below half the cadence"
+    )
+    assert stall_watchdog_due(5.0, session, s, now=100.0) is True, (
+        "did not fire at half the cadence, which is a genuine stall"
+    )
+
+    # A short-segment station keeps the configured threshold unchanged.
+    session.pipeline.stats.target_duration = 2.0
+    assert stall_watchdog_due(1.0, session, s, now=100.0) is True
+    # An unknown cadence (before the first playlist parse) must not disable it.
+    session.pipeline.stats.target_duration = 0.0
+    assert stall_watchdog_due(1.0, session, s, now=100.0) is True
+
+
 def test_the_watchdog_can_be_turned_off():
     session = _bare_session()
     s = settings(stall_reconnect_seconds=0.0)

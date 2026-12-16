@@ -926,51 +926,62 @@ class StreamSession:
         measured one when it is known - a forwarded station runs at its own
         rate, not the configured one - and the configured one otherwise.
 
-        The start-up burst is the exception, and it is the whole reason a
-        rejoin at tuning time used to jump forward.  When a pipeline starts,
-        it fetches every segment the playlist already held (up to three of
-        them) and emits them as fast as it can - for a station with ten
-        second segments that is **thirty seconds of audio produced inside two
-        seconds**, all of it older than the live edge. A radio that connected
-        before the burst began is served that audio from its first piece, so
-        it is playing tens of seconds behind the production edge; the reserve,
-        bounded by ``preroll_seconds``, had already evicted all but the newest
-        ten of them. Its next connection could therefore not resume where it
-        stopped - there was nothing left to resume *from* - and was primed
-        from the oldest piece the reserve still held, which is a jump forward
-        of the difference. Measured on the real service: a 30 s start-up burst
-        against a 10 s reserve, so ~20 s of audio disappeared between the
-        radio's first and second connection.
+        Three floors, and the largest wins
+        ----------------------------------
+        1. ``preroll_seconds`` - the ordinary cushion for a joining listener.
 
-        So while the burst is still being played out, the reserve holds all of
-        it. After that it falls back to ``preroll_seconds``: the burst has been
-        consumed by then, so a joining listener wants the usual ten seconds of
-        cushion, not half a minute of latency.
+        2. **Two segments of the station's cadence.** A live station publishes
+           one segment per ``#EXT-X-TARGETDURATION``, so its listeners' queues
+           *empty* once per cadence no matter how healthy everything is: the
+           next interval has not been produced yet. A ten-second station
+           therefore needs a ten-second reserve before anything is wrong, and
+           ``preroll_seconds`` (10 s) is exactly on the boundary. Measured on a
+           ten-second station (radiom2o): with the reserve at one cadence, a
+           rejoin was primed with 9.2 s, drained to zero in 6.5 s, and was
+           closed by the listener watchdog - repeatedly, and the reconnect
+           reproduced the same shortfall, so it never recovered.
+
+        3. **The start-up burst, for as long as its lag can be resumed.** A
+           pipeline starts by fetching every segment the playlist already held
+           and emits them far faster than realtime: on radiom2o that is **30 s
+           of audio produced inside two seconds**, all of it older than the
+           live edge. A radio served that burst plays tens of seconds behind
+           the production edge *for as long as it stays connected* - the lag
+           does not decay, because production and playback both run at
+           realtime. The reserve is therefore the only thing that can let its
+           next connection resume instead of jumping forward, and trimming it
+           back to ``preroll_seconds`` when a wall-clock window closed was
+           wrong: the lag was still there. Measured on the real service: a
+           rejoin logged ``reserve_pieces=18 primed=18`` while the departing
+           listener's floor sat 475 KB (30 s) behind the edge, so ~20 s of
+           audio vanished between two consecutive connections.
+
+        The total is bounded: ``startup_seconds`` comes from the playlist's
+        own ``EXTINF`` for the segments that existed when the pipeline started
+        (at most a handful), so this is a fixed number of seconds of audio per
+        station, not something that grows with uptime.
         """
         rate = self.pipeline.output_bitrate or self.settings.bitrate
         if rate <= 0:
             rate = self.settings.bitrate or 192000
-        seconds = self.settings.preroll_seconds
-        if self._startup_window_open():
-            seconds = max(seconds, self.pipeline.stats.startup_seconds)
+        seconds = max(self.settings.preroll_seconds, self._cadence_floor_seconds())
+        startup = self.pipeline.stats.startup_seconds
+        if startup > 0:
+            seconds = max(seconds, startup + self.settings.preroll_seconds)
         return max(int(seconds * rate / 8), 1)
 
-    def _startup_window_open(self) -> bool:
-        """Whether the pipeline's start-up burst is still being played out.
+    def _cadence_floor_seconds(self) -> float:
+        """Two segments of the station's declared cadence, or zero if unknown.
 
-        The burst is produced in a couple of seconds but holds
-        ``startup_seconds`` of audio, so the wall-clock window that matters is
-        ``startup_seconds`` long - plus one ``preroll_seconds`` of slack, which
-        covers the listener that joined mid-burst and the poll that closes it.
-        This is deliberately *not* an open-ended retention: a stale floor must
-        never pin a growing amount of audio in memory on a service that runs
-        for months.
+        Two rather than one: the queue legitimately empties once per cadence,
+        so a reserve of exactly one cadence leaves a rejoin with nothing at the
+        moment it is primed - the same failure in miniature. Two covers the
+        interval being produced plus the one after it.
         """
-        startup = self.pipeline.stats.startup_seconds
-        if startup <= 0:
-            return False
-        age = time.time() - self.pipeline.stats.started_at
-        return age <= startup + self.settings.preroll_seconds
+        cadence = self.pipeline.stats.target_duration
+        if cadence <= 0:
+            return 0.0
+        return 2.0 * cadence
 
     def _join_floor(self, client: str, user_agent: str) -> Optional[int]:
         """How many bytes of the session's audio *client* was already sent.

@@ -43,11 +43,95 @@ can play.</p>
 {% if target and usable %}
 <section class="card result">
   <p><strong>Radio URL</strong> - paste this into the radio:</p>
-  <code class="block">{{ radio_url }}</code>
-  <p class="muted">
-    Or <a href="{{ listen_url }}">play it in this browser</a>.
+  {% if compressed_error %}
+  <p class="verdict" data-state="info">
+    The compressed format cannot carry this source: {{ compressed_error }}.
+    The older formats below work unchanged - use one of them for this station.
+    Very long URLs can still be refused by a radio or a proxy.
   </p>
+  {% endif %}
+  {# A segmented control rather than a drop-down: three options do not need a
+     menu, and hiding two of them behind a click made the alternatives look
+     like an afterthought. It is built from real radio inputs, so keyboard
+     arrows, focus and screen readers work without script - the script only
+     reveals it and swaps the URL. Without JavaScript the default URL and the
+     full list at the bottom of the card are still there. #}
+  <fieldset class="format-picker" id="format-picker" hidden>
+    <legend>URL format</legend>
+    <div class="segmented">
+      {% for option in url_formats %}
+      <input type="radio" name="format" id="format-{{ option.id }}" value="{{ option.id }}"{% if option.selected %} checked{% endif %}>
+      <label for="format-{{ option.id }}">{{ option.short }}</label>
+      {% endfor %}
+    </div>
+  </fieldset>
+  <code class="block" id="radio-url" data-url="{{ radio_url }}">{{ radio_url }}</code>
+  {% if compressed_available %}
+  <p class="muted small">
+    <strong>Compressed</strong> is the recommended default: it keeps the source
+    URL opaque, which some radios need, because a target containing
+    <code>.m3u8</code> can be mistaken for a playlist even when the response is
+    plain MP3. The other two formats still work and are listed below.
+  </p>
+  {% endif %}
+  <p>
+    <button type="button" id="copy-url" hidden>Copy URL</button>
+    <span id="copy-status" class="muted small" role="status" aria-live="polite"></span>
+  </p>
+  <p class="muted">
+    Or <a id="listen-link" href="{{ listen_url }}">play it in this browser</a>.
+  </p>
+  <details class="formats">
+    <summary>All formats</summary>
+    <ul class="formats">
+      {% for option in url_formats %}
+      <li>
+        <strong>{{ option.label }}</strong>
+        <code class="block">{{ option.url }}</code>
+      </li>
+      {% endfor %}
+    </ul>
+  </details>
 </section>
+<script>
+(function () {
+  var picker = document.getElementById("format-picker");
+  var output = document.getElementById("radio-url");
+  var listen = document.getElementById("listen-link");
+  var copy = document.getElementById("copy-url");
+  var status = document.getElementById("copy-status");
+  if (!picker || !output) { return; }
+  var inputs = picker.querySelectorAll('input[name="format"]');
+  var urls = {{ url_formats | map(attribute="url") | list | tojson }};
+  var ids = {{ url_formats | map(attribute="id") | list | tojson }};
+  function selectedId() {
+    for (var i = 0; i < inputs.length; i++) {
+      if (inputs[i].checked) { return inputs[i].value; }
+    }
+    return "";
+  }
+  function apply() {
+    var index = Math.max(0, ids.indexOf(selectedId()));
+    var url = urls[index] || "";
+    output.textContent = url;
+    output.setAttribute("data-url", url);
+    if (listen) { listen.setAttribute("href", url); }
+    if (status) { status.textContent = ""; }
+  }
+  picker.hidden = false;
+  picker.addEventListener("change", apply);
+  if (copy && navigator.clipboard) {
+    copy.hidden = false;
+    copy.addEventListener("click", function () {
+      navigator.clipboard.writeText(output.getAttribute("data-url") || "").then(
+        function () { status.textContent = "Copied."; },
+        function () { status.textContent = "Copy failed - select the URL above."; }
+      );
+    });
+  }
+  apply();
+})();
+</script>
 {% elif target %}
 <section class="card">
   <p><strong>That does not look like a stream URL.</strong></p>
@@ -129,9 +213,16 @@ can play.</p>
 </section>
 
 <h2>How to use it</h2>
-<p>Give each radio the percent-encoded form of a stream URL. For example:</p>
+<p>Give each radio its playback URL - the compressed form is the default. For
+example:</p>
 <p><code class="block">{{ example_radio_url }}</code></p>
-<p>...or, more readably, <code>{{ base }}/stream?url=&lt;url&gt;</code></p>
+<p class="muted small">
+  The legacy <code>/&lt;percent-encoded-url&gt;</code> and
+  <code>/stream?url=...</code> forms still work; use
+  <code>radioconv url --format legacy</code> or <code>--format query</code>
+  when you need them. The compressed form is usually shorter, and hides the
+  <code>.m3u8</code> that some radios mistake for a playlist.
+</p>
 <p class="muted">
   There is no station list to configure: the radio is the configuration, and the
   URL above is all it needs. Optional <code>&amp;name=</code> sets the station

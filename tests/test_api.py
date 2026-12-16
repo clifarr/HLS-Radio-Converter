@@ -76,6 +76,19 @@ def test_parse_controls(query, expected):
     assert parse_controls(_Request(query).query_params) == expected
 
 
+def test_diagnostic_targets_drop_credentials_and_query_strings():
+    """A journal a user pastes into an issue must not leak signed URLs."""
+    from radioconv.api import _redacted_target
+
+    assert (
+        _redacted_target("https://user:secret@example.com/live/index.m3u8?token=abc", "")
+        == "https://example.com/live/index.m3u8"
+    )
+    assert _redacted_target("http://example.com:8123/x.m3u8?q=1", "Station") == "Station"
+    assert _redacted_target("http://[::1]:8123/x", "") == "http://[::1]:8123/x"
+    assert _redacted_target("http://example.com:bad/x", "") == "<unparseable-url>"
+
+
 def test_a_url_override_beats_the_configured_default():
     """`?codec=` and `?br=` are per-radio overrides, not suggestions.
 
@@ -248,7 +261,8 @@ def test_query_stream_round_trip(live_server, hls_server):
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("audio/")
         assert response.headers["icy-name"]
-        assert response.headers["cache-control"].startswith("no-store")
+        # Icecast 2.4.4's exact value; see tests/test_icecast_wire.py.
+        assert response.headers["cache-control"] == "no-cache, no-store"
         received = 0
         for chunk in response.iter_bytes():
             received += len(chunk)

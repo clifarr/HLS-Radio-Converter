@@ -154,6 +154,14 @@ class PipelineStats:
     #: in its reserve or the radio's next connection cannot resume from it -
     #: see ``StreamSession._reserve_limit_bytes``.
     startup_seconds: float = 0.0
+    #: The playlist's declared cadence (``#EXT-X-TARGETDURATION``), in seconds.
+    #: A live station publishes one segment per cadence, so the listener's
+    #: queue can be *empty* for up to that long even when nothing is wrong: the
+    #: audio for the next interval has not been produced yet. The session sizes
+    #: its reserve from this, and the listener watchdog widens its silence
+    #: threshold to it - a threshold below the cadence fires at every burst
+    #: boundary. Zero means "not known yet" (before the first playlist parse).
+    target_duration: float = 0.0
     failures: int = 0
     failovers: int = 0
     started_at: float = field(default_factory=time.time)
@@ -173,6 +181,7 @@ class PipelineStats:
             "segments": self.segments,
             "seconds_in": round(self.seconds_in, 1),
             "startup_seconds": round(self.startup_seconds, 1),
+            "target_duration": round(self.target_duration, 1),
             "bytes_in": self.bytes_in,
             "bytes_out": self.bytes_out,
             "failures": self.failures,
@@ -463,6 +472,13 @@ class StreamPipeline:
         """Run one source until it fails or ends, yielding output bytes."""
         tracker = PlaylistTracker(self._client, url, self.settings)
         info = await tracker.prime()
+        # The cadence is what the session sizes the reserve from and what the
+        # listener watchdog compares its silence threshold against, so it is
+        # recorded before the first byte is produced. ``getattr`` because a
+        # tracker is free to answer with a partial info object, and a missing
+        # cadence must degrade to the previous fixed behaviour rather than
+        # fail the stream.
+        self.stats.target_duration = float(getattr(info, "target_duration", 0.0) or 0.0)
 
         batch = tracker.take_buffered()
         init_segments = [s for s in batch if s.is_init]

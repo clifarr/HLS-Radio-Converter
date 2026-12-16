@@ -126,6 +126,15 @@ def build_parser() -> argparse.ArgumentParser:
     url_cmd.add_argument("url", help="the .m3u8 URL")
     url_cmd.add_argument("--host", help="host or IP the radio should use")
     url_cmd.add_argument("--port", type=int, help="port to use")
+    url_cmd.add_argument(
+        "--format",
+        choices=["compressed", "legacy", "query", "all"],
+        default="compressed",
+        help=(
+            "which playback URL to print: compressed (default), legacy "
+            "(/<percent-encoded-url>), query (/stream?url=...), or all three"
+        ),
+    )
 
     return parser
 
@@ -184,7 +193,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     # Import late: keep startup import cost (and thus cold-start latency) low.
     import uvicorn
 
-    from .api import create_app
+    from .api import _profile_name, create_app
+    from .wire_h11 import listener_wire_protocol
 
     # A flag on the command line outranks anything the settings page can save, so
     # the page has to be told which ones were given - otherwise it would accept a
@@ -195,6 +205,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
     app = create_app(settings, pinned=pinned)
 
     log.info("radioconv %s", __version__)
+    log.info(
+        "listener wire profile: Icecast-compatible HTTP/1.0 (h11, connection-close, no chunking)"
+    )
+    log.info(
+        "listener station headers: profile %s (icy_extended_headers=%s, icy_legacy_format=%s)",
+        _profile_name(settings.icy_extended_headers, settings.icy_legacy_format),
+        "on" if settings.icy_extended_headers else "off",
+        "on" if settings.icy_legacy_format else "off",
+    )
     log.info("listening on http://%s:%d", settings.host, settings.port)
     # The bitrate is named only where it applies, for the same reason the
     # settings page does it: with FFmpeg off nothing is encoded, so "output=auto
@@ -237,6 +256,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         loop="asyncio",
         timeout_graceful_shutdown=10,
         server_header=False,
+        # The listener-facing profile needs h11's connection-close body
+        # writer and a narrowly scoped HTTP/1.0 status line. Everything else
+        # (health, settings, metrics, docs) stays on the ordinary HTTP/1.1
+        # path. See `radioconv.wire_h11` for why this cannot be done beneath
+        # ASGI with a stock StreamingResponse.
+        http=listener_wire_protocol(),
     )
     server = uvicorn.Server(config)
     try:
@@ -312,12 +337,35 @@ def cmd_probe(args: argparse.Namespace, settings: Settings) -> int:
 
 # ----------------------------------------------------------------------- url
 def cmd_url(args: argparse.Namespace, settings: Settings) -> int:
-    from urllib.parse import quote
+    """Print the playback URL for one source, in the requested format.
+
+    The default changed to ``compressed`` because that is the form a radio
+    should be given: a source URL containing ``.m3u8`` can be mistaken for a
+    playlist. ``--format all`` prints compressed, legacy, query - in that order,
+    one URL per line and nothing else, so a script can still parse it.
+    """
+    from . import urlcodec
 
     host = args.host or settings.public_host or "localhost"
     port = args.port or settings.port
-    print(f"http://{host}:{port}/{quote(args.url, safe='')}")
-    print(f"http://{host}:{port}/stream?url={quote(args.url, safe='')}")
+    base = f"http://{host}:{port}"
+    formats = list(urlcodec.FORMATS) if args.format == "all" else [args.format]
+    # Build every requested URL before printing any: a machine-readable command
+    # must not emit a partial answer that a script would take as complete.
+    urls: List[str] = []
+    for fmt in formats:
+        try:
+            urls.append(urlcodec.build_url(base, args.url, fmt))
+        except urlcodec.UrlCodecError as exc:
+            print(f"radioconv: cannot build a {fmt} URL: {exc}", file=sys.stderr)
+            print(
+                "The compressed format is limited to 4096 bytes of source URL. "
+                "Try --format legacy or --format query.",
+                file=sys.stderr,
+            )
+            return 2
+    for url in urls:
+        print(url)
     return 0
 
 

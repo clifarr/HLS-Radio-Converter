@@ -129,36 +129,38 @@ There is also a PyInstaller spec for a machine with no Python at all - see
 
 ## Pointing your radio at it
 
-Two equivalent URL shapes. The first is **exactly** what version 1 used, so
-radios already configured keep working untouched.
+Three equivalent URL shapes, one pipeline. **Compressed is the default** for new
+URLs; the other two are unchanged, so configured radios keep working.
 
 ```text
-# 1. Version 1 shape: the whole .m3u8 URL, percent-encoded (unchanged)
+# 1. Compressed (default): the source URL, compressed and Base64url-encoded
+http://192.168.1.50:8123/s/1/X0VYyFC_lsGRqlhq
+# 2. Version 1 shape: the whole .m3u8 URL, percent-encoded (unchanged)
 http://192.168.1.50:8123/https%3A%2F%2Fexample.com%2Flive%2Findex.m3u8
-
-# 2. Readable: a normal query string
+# 3. Readable: a normal query string
 http://192.168.1.50:8123/stream?url=https://example.com/live/index.m3u8
 ```
 
+Compressed hides `.m3u8` from the radio: some sets (the Pure Elan Connect+ in
+[issue #3](https://github.com/clifarr/HLS-Radio-Converter/issues/3)) treat such a
+URL as a playlist even for continuous MP3. It is compression, **not encryption**.
+`1` is the wire-format version.
 **`192.168.1.50` is a placeholder** for this machine's address (the installer
 prints the real one); **`8123` is the default port**, changeable with `port` in
 `config.toml` or `--port`.
 
-Or open `http://192.168.1.50:8123/` in a browser and paste the `.m3u8` URL into
-the form, which gives you back the string to copy into the radio - or ask the CLI
-directly with `radioconv url '<m3u8-url>' --host 192.168.1.50`.
+Or open `http://192.168.1.50:8123/` and paste the `.m3u8` URL into the form, or
+ask the CLI: `radioconv url '<m3u8-url>' --host 192.168.1.50` (`--format legacy`,
+`query` or `all` for the other shapes).
 
-<a href="docs/landing-page.png"><img src="docs/landing-page.png" alt="The landing page: a box to paste an .m3u8 URL into, the percent-encoded radio URL it produces, and tiles showing how many stations and radios are live." width="700"></a>
+<a href="docs/landing-page.png"><img src="docs/landing-page.png" alt="The landing page: a box to paste an .m3u8 URL into, the radio URL it produces, and live station and listener counts." width="700"></a>
 
 There is also a live **`http://192.168.1.50:8123/dashboard`** showing what every
 station is doing right now - listeners, CPU, memory, restarts, dropped chunks and
-the audio sent and received over the last hour - refreshed once a second, with
-every figure explained on hover. It is a view of the JSON at `/metrics.json`
-(documented at `/docs`, which a script should read instead of the page).
+audio sent and received - refreshed once a second, every figure explained on
+hover. It reads `/metrics.json`, which a script should use instead.
 
 ### Optional extras
-
-Append these to either URL shape:
 
 | Parameter | Effect |
 |---|---|
@@ -302,7 +304,7 @@ need more:
 
 ```bash
 radioconv serve                     # run the server (also the default)
-radioconv url <m3u8-url>            # the URL to type into the radio
+radioconv url <m3u8-url>            # the URL to type into the radio (compressed)
 radioconv probe <m3u8-url>          # what is in a stream, and will ffmpeg be needed?
 radioconv check --end-to-end        # end-to-end self-test
 radioconv --help                    # everything else
@@ -362,6 +364,7 @@ How the engines work is covered in
 | Radio plays nothing only after switching to `?codec=adts`, though the station is fine | Its firmware may not accept `audio/aac` over HTTP, even though it decodes AAC from DAB+. Try `mime_override = "audio/aacp"` in the config file; if that does not help, that set really does want MP3. |
 | Every station silent, service healthy | `radioconv check`. If it reports no FFmpeg, nothing can be transcoded - see the note above on `apt install ffmpeg`. |
 | `503 busy` | Raise `max_sessions`, or reduce the number of different stations. |
+| Radio stuck on "Re-connecting" and the dashboard shows no listener | Look for `stream attempt rejected`, `listener … subscribed`, `headers ready` and `first audio` in `journalctl -u radioconv`. They distinguish "no request arrived" from "we rejected it" and from "we started sending". See [docs/icecast-wire.md](docs/icecast-wire.md). |
 | Choppy audio | Check the **Starved** column on `/dashboard` first. It is zero while a radio has audio and climbs only when one really has run dry; **Upstream idle** climbing to a segment or so is normal and not the same thing. A new listener is given recent audio immediately, so the jitter buffer is already several seconds deep - if **Starved** moves, the upstream is late or the machine is saturated, and lowering `bitrate` is the first thing to try. |
 | A switched-off radio stays on the dashboard, and its **Dropped** count keeps climbing | Normal for up to `listener_write_timeout` (30 s by default). A radio that loses power sends no goodbye, so the kernel keeps the connection for about fifteen minutes; this service puts its own deadline on the write instead, and the listener disappears at that deadline. The server's `ASGI callable returned without completing response` line is how the connection is closed and is expected here. |
 | `apt install` fails with `404 Not Found` | End-of-life Debian: `sudo ./packaging/install.sh --fix-eol-apt`. |
@@ -375,7 +378,7 @@ How the engines work is covered in
 
 ## Coming from version 1
 
-Your radios need no changes - `http://ip:8123/<percent-encoded-url>` behaves
+Your radios need no changes - `http://ip:8123/<percent-encoded-url>` still behaves
 exactly as before. Some settings were renamed (`ffmpeg_location` →
 `ffmpeg_path`, `ip_address` → `host`, `buffer_size` → `chunk_size`); `bitrate`
 and `port` are unchanged and the defaults match, so audio quality is the same out
