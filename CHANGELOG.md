@@ -3,6 +3,110 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.5.0] - 2026-12-16
+
+A Pure Elan Connect+ refused to play any stream from this converter while other
+radios played the same audio. The cause turned out to be the request target
+itself: the radio treats a URL containing `.m3u8` as an HLS playlist even when
+the response is continuous MP3, and the source URL was visible in both existing
+URL shapes. Playback URLs are now **compressed** by default - the source is
+compressed with a fixed dictionary and encoded as URL-safe Base64, so the token
+cannot contain `.m3u8` or a dot - and both older shapes keep working unchanged.
+The radio's owner confirmed the fix on the Pure, on a JVC and on an older
+Tranciva set. The investigation, including the diagnostic probes that isolated
+the cause, is recorded in [docs/issue-3-investigation.md](docs/issue-3-investigation.md).
+
+### Added
+
+- **Compressed radio URLs, now the default.** `GET /s/1/<token>` carries the
+  source URL compressed with a fixed 254-entry radio dictionary and encoded as
+  unpadded URL-safe Base64. The token is self-contained and stateless: no
+  database, no registration, no key, no redirect. It is compression, **not
+  encryption** - anyone can decode it, so it does not protect credentials or
+  signed query strings. The format is versioned (`/s/1/...`): the dictionary is
+  frozen and pinned by digest and golden vectors, so a future incompatible
+  change needs a new route version and every token already in a radio keeps
+  decoding. See [docs/compressed-urls.md](docs/compressed-urls.md).
+- **Both older forms still work unchanged**: `/<percent-encoded-url>` and
+  `/stream?url=...`, including their tolerated double-encoded and raw-query
+  variants. All three decode to the same source and join the same live session.
+- **A format selector in the web UI**, defaulting to compressed, with all three
+  URLs generated server-side from one source so switching never re-probes. It is
+  a segmented control (three pills built on real radio inputs, so arrow keys and
+  screen readers work) rather than a drop-down. The control is revealed by
+  script; without JavaScript the default URL and the "All formats" list are
+  still there, and the copy button degrades to selecting the text. The example
+  URL and the passthrough link use the compressed form too. A source above the
+  compressed format's 4,096-byte limit reports that limit and falls back to the
+  legacy format instead of failing.
+- **`radioconv url --format {compressed,legacy,query,all}`**. The default output
+  is now one compressed URL; `--format all` prints compressed, legacy, query in
+  that order. Scripts that parsed the old two-line output need `--format all`.
+  An unencodable source exits non-zero with a message instead of a traceback.
+- **An Icecast-compatible listener response.** A live stream now sends
+  `HTTP/1.0 200 OK` with `Connection: close`, no `Transfer-Encoding`, no
+  `Content-Length` and raw audio until the connection closes, and the headers a
+  conventional Icecast mount sends: `Cache-Control: no-cache, no-store`,
+  `Expires`, `Pragma`, `Server: HLS-Radio-Converter/<version>`, `icy-name`,
+  `icy-description`, `icy-url`, `icy-genre`, `icy-pub` and `icy-br`, with the
+  `icy-*` fields serialised without a space after the colon as stock Icecast
+  does. The response is chosen per request: `/health`, `/metrics`, the browser
+  pages, `/docs` and errors keep ordinary HTTP/1.1 framing. The deliberate
+  differences are listed in [docs/icecast-wire.md](docs/icecast-wire.md).
+- **Station header settings.** `icy_extended_headers` (default on) adds
+  `icy-url`, `icy-genre` and `icy-pub`; `icy_legacy_format` (default on) writes
+  the `icy-*` fields with no space after the colon; `icy_url` defaults to the
+  project URL (converter information, never a claimed station website) and
+  accepts only a safe absolute `http(s)://` URL; `icy_genre` defaults to the
+  neutral `Various`.
+- **Per-listener diagnostics.** Incoming attempts log the method, peer, HTTP
+  version, route, metadata request, wire profile, time to headers, time to first
+  audio and the close reason, with a bounded `ua=` field and a boolean metadata
+  flag. Rejections are rate-limited per peer and reason, and targets are reduced
+  to scheme/host/path so query strings and userinfo do not enter the journal.
+
+### Changed
+
+- **Live headers follow the reference block.** `Cache-Control` is exactly
+  `no-cache, no-store`, `Expires` is the conventional 1997 value, and the
+  converter-only `Accept-Ranges: none` and placeholder `icy-url: /` are gone.
+- **`icy-br` describes the actual stream.** It is the configured rate for a
+  re-encode or the measured rate for a forwarded stream, and it is omitted
+  until one of those is known instead of claiming a transcode bitrate for a
+  passthrough stream.
+- **A fatal startup failure is reported before the status line.** A short,
+  bounded settle wait lets an invalid playlist or an unplayable source return
+  `503` instead of `200` followed by silence.
+
+### Fixed
+
+- **A re-anchor no longer starts a reconnect loop on long-segment stations.**
+  Reported after a microwave test: once interference had forced a re-anchor,
+  the radio buffered, played and stopped over and over, and restarting the
+  channel did not clear it (only a power cycle did). Three causes, all measured
+  on the live service:
+  - The reserve dropped back to `preroll_seconds` once a wall-clock window
+    closed, although a listener served the start-up burst stays tens of seconds
+    behind the production edge for as long as it is connected. A rejoin logged
+    `reserve_pieces=18 primed=18` against a floor **475 KB (30 s)** behind the
+    edge, so ~20 s of audio vanished between two consecutive connections. The
+    reserve now keeps the burst's lag for good, and always holds at least two
+    segments of the station's `#EXT-X-TARGETDURATION`.
+  - The listener watchdog fired at 1.0 s of *release* gap on a station that
+    publishes every 10 s. The gaps that closed connections clustered at
+    **1.00-1.38 s** - jitter around a burst boundary. The effective threshold
+    is now at least half the station's cadence.
+  - The watchdog also fired with audio still queued (measured: gaps of 1.08 s,
+    1.46 s and 3.06 s with **18 pieces queued**). A listener with audio to play
+    is not starved, so the watchdog now requires an empty queue.
+- **No HTTP chunk framing reaches a radio.** The live body is connection-
+  delimited on the wire; internal queue pieces and paced writes are unchanged.
+- **`HEAD` cannot allocate a pipeline.** It returns `405` (Icecast 2.4.4 returns
+  `400`), as do other unsupported methods; both are documented as intentional.
+- **Metadata remains opt-in per request.** `icy-metaint` and the blocks appear
+  only when both the setting and `Icy-MetaData: 1` are present, with the
+  existing frame-aligned grid.
+
 ## [2.4.4] - 2026-11-13
 
 The self-repair could not fire on an installation that forwards the station's
@@ -1705,6 +1809,7 @@ for the FFmpeg-free pass-through path, per-listener pacing with drop
 isolation, a dashboard with health metrics, and a systemd installer for the
 Raspberry Pi.
 
+[2.5.0]: https://github.com/clifarr/HLS-Radio-Converter/releases/tag/v2.5.0
 [2.4.4]: https://github.com/clifarr/HLS-Radio-Converter/releases/tag/v2.4.4
 [2.4.3]: https://github.com/clifarr/HLS-Radio-Converter/releases/tag/v2.4.3
 [2.4.2]: https://github.com/clifarr/HLS-Radio-Converter/releases/tag/v2.4.2

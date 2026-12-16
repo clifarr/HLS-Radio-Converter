@@ -256,8 +256,8 @@ CASES: List[Case] = [
         # the advice untrustworthy where it does work.
         "the page suggests a codec override that cannot help",
         PKG / "web.py",
-        '    if not engine or not engine.get("kind") or not encoded:',
-        "    if not engine or not encoded:",
+        '    if not engine or not engine.get("kind") or not target:',
+        "    if not engine or not target:",
         "test_the_verdict_says_when_ffmpeg_is_simply_required",
     ),
     Case(

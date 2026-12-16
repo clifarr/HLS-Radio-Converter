@@ -139,6 +139,106 @@ code { font-size: .88em; background: #fff; border: 1px solid var(--line); border
 .verdict[data-state="bad"] { color: var(--bad); }
 .card.result code.block { background: #fff; }
 
+/* The three playback formats on the converter page: a segmented control, not
+   a drop-down. A drop-down hides two of the three options behind a click, so
+   the alternatives looked like an afterthought even though they are fully
+   supported; a segmented control shows the whole choice at a glance and makes
+   the recommended one obvious by being the selected segment. Built on real
+   radio inputs (visually hidden, their labels styled as segments) so arrow-key
+   navigation, focus rings and screen readers work with no script. The fieldset
+   starts `hidden` and is only revealed once the script that swaps the URL has
+   run - an inert picker would be worse than no picker at all. */
+.format-picker {
+  border: 0;
+  margin: .15rem 0 .65rem;
+  padding: 0;
+  min-width: 0;
+}
+.format-picker[hidden] { display: none; }
+.format-picker legend {
+  padding: 0;
+  margin-bottom: .35rem;
+  font-size: .85rem;
+  color: var(--muted);
+}
+.segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  max-width: 100%;
+  padding: 3px;
+  background: #e9e9e9;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+/* `.card input` stretches inputs to full width for the URL field; these are
+   the visually-hidden radios, so undo all of it explicitly. */
+.card .segmented input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  opacity: 0;
+}
+.card .segmented label {
+  display: inline-block;
+  margin: 0;
+  padding: .32rem .85rem;
+  border-radius: 999px;
+  font-size: .88rem;
+  line-height: 1.35;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background-color .15s ease, color .15s ease;
+}
+.card .segmented label:hover { color: var(--fg); }
+.card .segmented input:checked + label {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.card .segmented input:focus-visible + label {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* On a narrow phone the three segments wrap instead of squeezing; the pill
+   keeps its shape around each row. */
+@media (max-width: 26rem) {
+  .segmented { border-radius: .6rem; }
+  .card .segmented label { border-radius: .4rem; }
+}
+
+/* The "All formats" list: the no-JavaScript fallback and a place to copy any
+   of the three URLs. Unstyled it was a bulleted list of long code blocks. */
+details.formats { margin-top: .8rem; }
+details.formats summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-size: .9rem;
+}
+details.formats ul.formats {
+  list-style: none;
+  margin: .6rem 0 0;
+  padding: 0;
+}
+details.formats ul.formats li { margin: .55rem 0 0; }
+details.formats ul.formats strong {
+  display: block;
+  margin-bottom: .2rem;
+  font-size: .8rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+details.formats ul.formats code.block { font-size: .8rem; }
+
 /* ----------------------------------------------------------- settings page */
 /* A row per setting: the name in a fixed left column, the control and its
    explanation to the right of it. The help text is the reason this page exists
